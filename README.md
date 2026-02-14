@@ -1,6 +1,16 @@
 # HPCM Win
 
-Windows-focused HPCM image codec app with Explorer integration.
+HPCM Win is a native-feeling Windows desktop tool for neural image compression.
+
+It encodes common images into `.hpcm` bitstreams and decodes `.hpcm` back to viewable images, with Explorer right-click integration for everyday use.
+
+This app is built on the **LIC-HPCM** codec from the official repository:
+- https://github.com/lyq133/LIC-HPCM
+
+The underlying compression algorithm is **Hierarchical Progressive Context Modeling (HPCM)** from:
+- *Learned Image Compression with Hierarchical Progressive Context Modeling* (ICCV 2025)
+- Authors: **Yuqi Li, Haotian Zhang, Li Li, Dong Liu**
+- arXiv: https://arxiv.org/abs/2507.19125
 
 ## What This Repo Contains
 - `hpcm_tool.py`: tabbed desktop app (`Encode`, `Decode`, `Settings`)
