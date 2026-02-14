@@ -1,0 +1,18 @@
+# Python caches
+__pycache__/
+*.pyc
+
+# Build/temp
+.tmp/
+dist/
+installer/dist/
+
+# Virtual envs
+.venv/
+.venv_cpu/
+
+# User settings output
+.hpcm_user/
+
+# Keep tracked release artifact
+!release/
