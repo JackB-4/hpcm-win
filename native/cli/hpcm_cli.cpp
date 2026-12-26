@@ -28,7 +28,7 @@
 
 namespace fs = std::filesystem;
 
-static constexpr const char* HPCM_VERSION = "2.0.0";
+static constexpr const char* HPCM_VERSION = "2.1.0";
 static constexpr const char* GITHUB_OWNER = "JackB-4";
 static constexpr const char* GITHUB_REPO  = "hpcm-win";
 
@@ -113,7 +113,7 @@ bool start_service_bg(const std::wstring& extra_args = L"--idle-timeout 300") {
 }
 
 std::string query_latest_github_tag() {
-    HINTERNET hSession = WinHttpOpen(L"HPCM-Updater/2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSession = WinHttpOpen(L"HPCM-Updater/2.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSession) return "";
     HINTERNET hConn = WinHttpConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hConn) { WinHttpCloseHandle(hSession); return ""; }
@@ -181,12 +181,12 @@ int cmd_update(bool check_only, bool force) {
 
 void print_help() {
     printf(
-        "HPCM v%s - Native GPU (D3D12 SM6.4) & CPU (AVX2) Neural Image Codec\n\n"
+        "HPCM v%s - Native GPU (CUDA PTX / D3D12 SM6.4) & Multi-ISA CPU Neural Image Codec\n\n"
         "Usage:\n"
-        "  hpcm encode <image> [out.hpcm] [--model path.hpcmq] [--gpu|--cpu|--auto] [--no-thumb]\n"
-        "  hpcm decode <file.hpcm> [out.png] [--model path.hpcmq] [--gpu|--cpu|--auto] [--open]\n"
+        "  hpcm encode <image> [out.hpcm] [--model path.hpcmq] [--auto|--gpu|--cuda|--d3d12|--cpu] [--no-thumb]\n"
+        "  hpcm decode <file.hpcm> [out.png] [--model path.hpcmq] [--auto|--gpu|--cuda|--d3d12|--cpu] [--open]\n"
         "  hpcm info   <file.hpcm>\n"
-        "  hpcm bench  [image] [--model path.hpcmq] [--gpu|--cpu]\n"
+        "  hpcm bench  [image] [--model path.hpcmq] [--auto|--gpu|--cuda|--d3d12|--cpu] [--iters N]\n"
         "  hpcm service <start|stop|status>\n"
         "  hpcm update [--check] [--force]\n"
         "  hpcm version\n\n"
@@ -339,16 +339,20 @@ int main(int argc, char** argv) {
     int thumb_dim = 160;
     bool open_after = false;
     int threads = 0;
+    int iters = 1;
     std::vector<std::string> pos;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--cpu") dev = HPCM_DEVICE_CPU;
         else if (a == "--gpu") dev = HPCM_DEVICE_GPU;
+        else if (a == "--cuda") dev = HPCM_DEVICE_CUDA;
+        else if (a == "--d3d12") dev = HPCM_DEVICE_D3D12;
         else if (a == "--auto") dev = HPCM_DEVICE_AUTO;
         else if (a == "--no-thumb") thumb_dim = 0;
         else if (a == "--open") open_after = true;
         else if (a == "--thumb-size" && i + 1 < argc) thumb_dim = std::atoi(argv[++i]);
         else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
+        else if (a == "--iters" && i + 1 < argc) iters = std::max(1, std::atoi(argv[++i]));
         else if ((a == "--model" || a == "-m") && i + 1 < argc) model_path = argv[++i];
         else pos.push_back(a);
     }
@@ -415,16 +419,28 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> rgb; uint32_t w = 0, h = 0; std::string err;
             if (!hpcm::wic_load_rgb8(pos[0], rgb, w, h, err)) { fprintf(stderr, "%s\n", err.c_str()); hpcm_destroy(ctx); return 1; }
             uint8_t *eb = nullptr, *dp = nullptr; size_t esz = 0; uint32_t dw = 0, dh = 0; HpcmStats es = {}, ds = {};
+            // Warmup pass (populates GPU/CPU caches & boosts clocks)
             hpcm_encode_rgb(ctx, rgb.data(), w, h, w*3, 0, &eb, &esz, &es);
             hpcm_decode_memory(ctx, eb, esz, 0, &dp, &dw, &dh, &ds);
             double psnr = calc_psnr(rgb.data(), dp, w, h);
-            double bpp = (double)(es.y_bytes + es.z_bytes) * 8.0 / (double)(w * h);
-            printf("  %s (%ux%u): enc=%.1f ms | dec=%.1f ms | %u B (%.4f bpp) | PSNR=%.2f dB\n",
-                   pos[0].c_str(), w, h, es.elapsed_ms, ds.elapsed_ms, es.y_bytes + es.z_bytes, bpp, psnr);
             hpcm_free(eb); hpcm_free(dp);
+
+            double sum_enc = 0.0, sum_dec = 0.0;
+            uint32_t stream_bytes = 0;
+            for (int it = 0; it < iters; ++it) {
+                hpcm_encode_rgb(ctx, rgb.data(), w, h, w*3, 0, &eb, &esz, &es);
+                hpcm_decode_memory(ctx, eb, esz, 0, &dp, &dw, &dh, &ds);
+                sum_enc += es.elapsed_ms;
+                sum_dec += ds.elapsed_ms;
+                stream_bytes = es.y_bytes + es.z_bytes;
+                hpcm_free(eb); hpcm_free(dp);
+            }
+            double bpp = (double)stream_bytes * 8.0 / (double)(w * h);
+            printf("  %s (%ux%u): enc=%.1f ms | dec=%.1f ms | %u B (%.4f bpp) | PSNR=%.2f dB\n",
+                   pos[0].c_str(), w, h, sum_enc / iters, sum_dec / iters, stream_bytes, bpp, psnr);
         } else {
-            uint32_t res[4][2] = {{512,512},{768,512},{1024,1024},{1920,1080}};
-            int count = hpcm_is_gpu(ctx) ? 4 : 3;
+            uint32_t res[5][2] = {{512,512},{768,512},{1024,1024},{1920,1080},{3840,2160}};
+            int count = hpcm_is_gpu(ctx) ? 5 : 3;
             for (int r = 0; r < count; ++r) {
                 uint32_t sw = res[r][0], sh = res[r][1];
                 std::vector<uint8_t> srgb((size_t)sw * sh * 3);

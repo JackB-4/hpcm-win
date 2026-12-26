@@ -90,7 +90,8 @@ HPCM_API HpcmContext* hpcm_create(const char* model_hpcmq_path, HpcmDevice devic
     auto ctx = std::make_unique<HpcmContext>();
     std::string err;
 
-    bool try_gpu = (device == HPCM_DEVICE_AUTO || device == HPCM_DEVICE_GPU);
+    bool try_cuda  = (device == HPCM_DEVICE_AUTO || device == HPCM_DEVICE_GPU || device == HPCM_DEVICE_CUDA);
+    bool try_d3d12 = (device == HPCM_DEVICE_AUTO || device == HPCM_DEVICE_GPU || device == HPCM_DEVICE_D3D12);
     bool need_cpu_pack = (device == HPCM_DEVICE_CPU);
 
     // Load model (skip CPU packing if GPU succeeds to save ~85 MB RAM & ~15 ms startup!)
@@ -99,12 +100,29 @@ HPCM_API HpcmContext* hpcm_create(const char* model_hpcmq_path, HpcmDevice devic
         return nullptr;
     }
 
-    if (try_gpu) {
-        std::string gpu_err;
-        ctx->backend = hpcm::create_gpu_d3d12_backend(ctx->model, gpu_err);
-        if (!ctx->backend && device == HPCM_DEVICE_GPU) {
-            set_err("GPU backend failed: " + gpu_err);
-            return nullptr;
+    std::string gpu_err;
+    if (try_cuda) {
+        std::string cu_err;
+        ctx->backend = hpcm::create_gpu_cuda_backend(ctx->model, cu_err);
+        if (!ctx->backend) {
+            gpu_err = "CUDA: " + cu_err;
+            if (device == HPCM_DEVICE_CUDA) {
+                set_err("CUDA backend failed: " + cu_err);
+                return nullptr;
+            }
+        }
+    }
+
+    if (!ctx->backend && try_d3d12) {
+        std::string d3d_err;
+        ctx->backend = hpcm::create_gpu_d3d12_backend(ctx->model, d3d_err);
+        if (!ctx->backend) {
+            if (!gpu_err.empty()) gpu_err += "; ";
+            gpu_err += "D3D12: " + d3d_err;
+            if (device == HPCM_DEVICE_GPU || device == HPCM_DEVICE_D3D12) {
+                set_err("GPU backend failed: " + gpu_err);
+                return nullptr;
+            }
         }
     }
 

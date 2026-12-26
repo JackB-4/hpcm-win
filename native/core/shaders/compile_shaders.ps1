@@ -12,20 +12,27 @@ if (-not $dxc) {
 Write-Host "Using DXC: $dxc"
 
 $entries = @(
-    "cs_quant_act",
-    "cs_gemm_i8",
-    "cs_dwconv3x3",
-    "cs_im2col_pconv",
-    "cs_pack_2x2",
+    "cs_quant_act_64",
+    "cs_quant_act_256",
+    "cs_gemm_i8_128",
+    "cs_gemm_i8_64",
+    "cs_im2col_quant_pconv",
+    "cs_merge_quant_pconv",
+    "cs_pack2x2_quant",
     "cs_unpack_2x2",
-    "cs_conv4x4_down",
-    "cs_deconv4x4_up",
+    "cs_concat960_quant",
+    "cs_dwconv3x3_quant_960",
+    "cs_conv4x4_down_u8_f16",
+    "cs_deconv4x4_up_u8_f16",
     "cs_cross_attn",
-    "cs_mul_channel",
-    "cs_concat_960",
-    "cs_copy_buf",
-    "cs_gather_step_sm",
-    "cs_scatter_step_yhat"
+    "cs_extract_s1_ctx",
+    "cs_extract_y_s1_s2",
+    "cs_trans_s1_to_s2",
+    "cs_trans_s2_to_s3",
+    "cs_encode_step",
+    "cs_gather_step_sidx",
+    "cs_scatter_yq_add_mn",
+    "cs_zero_u4"
 )
 
 $sb = [System.Text.StringBuilder]::new()

@@ -13,22 +13,14 @@ namespace hpcm {
 struct QLinearWeights {
     int32_t N = 0;          // out channels
     int32_t K = 0;          // padded in channels (multiple of 32)
+    int32_t K_cpu = 0;      // CPU packed K (K for AVX2/AVX-VNNI, 64-aligned for AVX-512 VNNI)
     const int8_t* w_raw = nullptr;    // [N, K] row-major (for GPU upload)
-    std::vector<int8_t> w_packed_cpu; // [N/4, K/32, 4, 32] packed for AVX2 vpmaddubsw
+    std::vector<int8_t> w_packed_cpu; // backing storage (+64B for 64B alignment)
+    const int8_t* w_packed_ptr = nullptr; // 64-byte aligned packed weights [N/4, K_cpu/step, 4, step]
     const float* scale = nullptr;     // [N]
     const float* wsum_s = nullptr;    // [N] = sum_k(w_q) * scale
     const float* bias = nullptr;      // [N]
-    std::vector<float> bias_adj_cpu;  // not needed if we use x_min directly!
-    // NOTE: On CPU: y = (acc_u8 * a_scale + x_min * w_sum) * w_scale + bias
-    //       On GPU: q_i8 = q_u8 - 128 -> acc_i8 = acc_u8 - 128 * w_sum
-    //       so (acc_i8 * a_scale + (x_min + 128*a_scale) * w_sum) * w_scale + bias
-    //       = ((acc_u8 - 128*w_sum)*a_scale + x_min*w_sum + 128*a_scale*w_sum)*w_scale + bias
-    //       = (acc_u8 * a_scale + x_min * w_sum) * w_scale + bias!
-    //       To guarantee 100% BIT-EXACT match on BOTH CPU & GPU, BOTH CPU and GPU compute:
-    //         int32 acc_centered = acc_u8 - 128 * w_sum_i32  (CPU) == sum((q_u8-128)*w_q) (GPU)
-    //         float v = (float(acc_centered) * a_scale) * w_scale + a_center * wsum_s + bias;
-    //       where a_center = x_min + 128.0f * a_scale!
-    std::vector<int32_t> w_sum_i32;   // [N] = sum_k(w_q[n, k])
+    std::vector<int32_t> w_sum_i32;   // [N_pad4] = sum_k(w_q[n, k])
 };
 
 struct PConvRBWeights {
@@ -160,6 +152,7 @@ public:
 };
 
 std::unique_ptr<HpcmBackend> create_cpu_backend(const HpcmModel& model, int32_t num_threads);
+std::unique_ptr<HpcmBackend> create_gpu_cuda_backend(const HpcmModel& model, std::string& err);
 std::unique_ptr<HpcmBackend> create_gpu_d3d12_backend(const HpcmModel& model, std::string& err);
 
 } // namespace hpcm

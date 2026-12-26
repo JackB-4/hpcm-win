@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "../include/hpcm_engine.h"
 #include "../include/hpcm_wic_io.h"
+#include "hpcm_cpu_isa.h"
 #include <windows.h>
 #include <algorithm>
 #include <cstring>
@@ -22,17 +23,27 @@ const HpcmModel::TensorView* HpcmModel::find_tensor(const std::string& name, std
     return &it->second;
 }
 
-static void pack_B4_cpu(const int8_t* B, std::vector<int8_t>& Bp, int32_t N, int32_t K) {
+static void pack_B4_cpu(const int8_t* B, QLinearWeights& dst, int32_t N, int32_t K, bool use_64) {
+    int32_t step  = use_64 ? 64 : 32;
     int32_t N_pad = (N + 3) & ~3;
-    Bp.assign((size_t)N_pad * K, 0);
+    int32_t K_cpu = (K + step - 1) & ~(step - 1);
+    dst.K_cpu = K_cpu;
+    size_t bytes = (size_t)N_pad * K_cpu;
+    dst.w_packed_cpu.assign(bytes + 64u, 0);
+    uintptr_t raw = reinterpret_cast<uintptr_t>(dst.w_packed_cpu.data());
+    uintptr_t aln = (raw + 63u) & ~uintptr_t(63u);
+    int8_t* base = reinterpret_cast<int8_t*>(aln);
+    dst.w_packed_ptr = base;
+
     for (int32_t n = 0; n < N; n += 4) {
         int32_t nb = std::min(4, N - n);
-        int8_t* dst = Bp.data() + (size_t)n * K;
-        for (int32_t k = 0; k < K; k += 32) {
+        int8_t* out = base + (size_t)n * K_cpu;
+        for (int32_t k = 0; k < K_cpu; k += step) {
+            int32_t copy_k = std::min(step, std::max(0, K - k));
             for (int32_t i = 0; i < nb; ++i) {
-                std::memcpy(dst + i * 32, B + (size_t)(n + i) * K + k, 32);
+                if (copy_k > 0) std::memcpy(out + i * step, B + (size_t)(n + i) * K + k, (size_t)copy_k);
             }
-            dst += 4 * 32;
+            out += 4 * step;
         }
     }
 }
@@ -45,12 +56,14 @@ bool HpcmModel::load_qlinear(const std::string& prefix, QLinearWeights& dst, boo
 
     dst.N = (int32_t)tw->shape[0];
     dst.K = (int32_t)tw->shape[1];
+    dst.K_cpu = dst.K;
     dst.w_raw  = reinterpret_cast<const int8_t*>(tw->ptr);
     dst.scale  = reinterpret_cast<const float*>(ts->ptr);
     dst.wsum_s = reinterpret_cast<const float*>(tws->ptr);
     dst.bias   = reinterpret_cast<const float*>(tb->ptr);
 
-    dst.w_sum_i32.resize(dst.N);
+    int32_t N_pad = (dst.N + 3) & ~3;
+    dst.w_sum_i32.assign(N_pad, 0);
     for (int32_t n = 0; n < dst.N; ++n) {
         const int8_t* row = dst.w_raw + (size_t)n * dst.K;
         int32_t sum = 0;
@@ -58,7 +71,8 @@ bool HpcmModel::load_qlinear(const std::string& prefix, QLinearWeights& dst, boo
         dst.w_sum_i32[n] = sum;
     }
     if (pack_cpu) {
-        pack_B4_cpu(dst.w_raw, dst.w_packed_cpu, dst.N, dst.K);
+        bool use_64 = (detect_cpu_isa() == CpuIsa::AVX512_VNNI);
+        pack_B4_cpu(dst.w_raw, dst, dst.N, dst.K, use_64);
     }
     return true;
 }

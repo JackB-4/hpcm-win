@@ -36,13 +36,22 @@ function Invoke-MSVC([string]$Title, [string]$Cmd) {
 }
 
 $inc = "/I`"$native\include`" /I`"$native\core`""
-$cflags = "/nologo /O2 /Oi /arch:AVX2 /EHsc /std:c++20 /MD /DNDEBUG $inc"
+# Universal x64 baseline (NO /arch:AVX2) so binaries launch crash-free on EVERY 64-bit Windows CPU since 2003!
+$cflags      = "/nologo /O2 /Oi /EHsc /std:c++20 /MD /DNDEBUG $inc"
+$cflagsAvx2  = "$cflags /arch:AVX2"
+$cflagsAvx5  = "$cflags /arch:AVX512"
 
-# 2. Build hpcm_core.dll (AVX2 CPU + D3D12 SM6.4 GPU + fast rANS)
+# 2. Build hpcm_core.dll (Zero-bloat CUDA PTX + Universal D3D12 SM6.4 + 5-tier AVX-512/VNNI/AVX2/SSSE3/SSE2 CPU)
 Invoke-MSVC "[2/6] Building hpcm_core.dll" (
-    "cl $cflags /DHPCM_CORE_EXPORTS /LD " +
-    "`"$native\core\hpcm_model.cpp`" `"$native\core\hpcm_cpu.cpp`" `"$native\core\hpcm_gpu_d3d12.cpp`" `"$native\core\hpcm_codec.cpp`" " +
-    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_core.dll`" /link /IMPLIB:`"$binDir\hpcm_core.lib`" ole32.lib oleaut32.lib windowscodecs.lib d3d12.lib dxgi.lib"
+    "cl $cflags /DHPCM_CORE_EXPORTS /c " +
+    "`"$native\core\hpcm_model.cpp`" `"$native\core\hpcm_codec.cpp`" `"$native\core\hpcm_gpu_cuda.cpp`" `"$native\core\hpcm_gpu_d3d12.cpp`" `"$native\core\hpcm_cpu_sse.cpp`" " +
+    "/Fo:`"$objDir\\`" && " +
+    "cl $cflagsAvx2 /DHPCM_CORE_EXPORTS /c `"$native\core\hpcm_cpu.cpp`" `"$native\core\hpcm_cpu_vnni.cpp`" /Fo:`"$objDir\\`" && " +
+    "cl $cflagsAvx5 /DHPCM_CORE_EXPORTS /c `"$native\core\hpcm_cpu_avx512.cpp`" /Fo:`"$objDir\\`" && " +
+    "link /nologo /DLL /OUT:`"$binDir\hpcm_core.dll`" /IMPLIB:`"$binDir\hpcm_core.lib`" " +
+    "`"$objDir\hpcm_model.obj`" `"$objDir\hpcm_codec.obj`" `"$objDir\hpcm_gpu_cuda.obj`" `"$objDir\hpcm_gpu_d3d12.obj`" " +
+    "`"$objDir\hpcm_cpu_sse.obj`" `"$objDir\hpcm_cpu.obj`" `"$objDir\hpcm_cpu_vnni.obj`" `"$objDir\hpcm_cpu_avx512.obj`" " +
+    "ole32.lib oleaut32.lib windowscodecs.lib d3d12.lib dxgi.lib"
 )
 
 # 3. Build hpcm_wic.dll (Windows Imaging Component IWICBitmapDecoder + Explorer IThumbnailProvider)

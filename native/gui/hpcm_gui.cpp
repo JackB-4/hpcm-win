@@ -110,7 +110,9 @@ void scan_models() {
 HpcmDevice selected_device() {
     int idx = (int)SendMessageW(g_cbDev, CB_GETCURSEL, 0, 0);
     if (idx == 1) return HPCM_DEVICE_GPU;
-    if (idx == 2) return HPCM_DEVICE_CPU;
+    if (idx == 2) return HPCM_DEVICE_CUDA;
+    if (idx == 3) return HPCM_DEVICE_D3D12;
+    if (idx == 4) return HPCM_DEVICE_CPU;
     return HPCM_DEVICE_AUTO;
 }
 
@@ -233,18 +235,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return c;
         };
 
-        mk(L"STATIC", L"HPCM v2  —  Neural Image Codec (D3D12 GPU + AVX2 CPU)", 0, 16, 12, 600, 28, 0, true);
+        mk(L"STATIC", L"HPCM v2.1  —  Neural Image Codec (CUDA / D3D12 GPU + Multi-ISA CPU)", 0, 16, 12, 600, 28, 0, true);
         mk(L"STATIC", L"Input image or .hpcm (drag & drop supported):", 0, 16, 50, 360, 20, 0);
         g_edIn = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 16, 72, 500, 26, ID_EDIT_INPUT);
         mk(L"BUTTON", L"Browse...", BS_PUSHBUTTON, 526, 71, 90, 28, ID_BTN_BROWSE_IN);
 
         mk(L"STATIC", L"Model (.hpcmq):", 0, 16, 112, 120, 20, 0);
         g_cbModel = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 130, 108, 220, 200, ID_COMBO_MODEL);
-        mk(L"STATIC", L"Device:", 0, 370, 112, 60, 20, 0);
-        g_cbDev = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 430, 108, 186, 120, ID_COMBO_DEVICE);
-        SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"Auto (GPU -> CPU)");
-        SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"GPU (Direct3D 12)");
-        SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"CPU (AVX2 SIMD)");
+        mk(L"STATIC", L"Device:", 0, 360, 112, 55, 20, 0);
+        g_cbDev = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 418, 108, 198, 160, ID_COMBO_DEVICE);
+        SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"Auto (CUDA -> D3D12 -> CPU)");
+        SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"GPU (Auto: CUDA / D3D12)");
+        SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"GPU (NVIDIA CUDA PTX)");
+        SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"GPU (Direct3D 12 SM6.4)");
+        SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"CPU (Auto AVX-512/VNNI/AVX2/SSE)");
         SendMessageW(g_cbDev, CB_SETCURSEL, 0, 0);
 
         g_chkThumb = mk(L"BUTTON", L"Embed tiny preview thumbnail (instant File Explorer icons)", BS_AUTOCHECKBOX, 16, 146, 460, 22, ID_CHK_THUMB);
@@ -260,7 +264,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         DragAcceptFiles(hwnd, TRUE);
         scan_models();
-        append_log(L"HPCM v2.0.0 ready. Drop any PNG/JPG/WebP or .hpcm file onto this window.");
+        append_log(L"HPCM v2.1.0 ready. Drop any PNG/JPG/WebP or .hpcm file onto this window.");
         return 0;
     }
     case WM_DROPFILES: {
@@ -334,7 +338,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nShow) {
     RegisterClassExW(&wc);
 
     g_hwnd = CreateWindowExW(
-        0, L"HPCMGuiWindow", L"HPCM v2 — Neural Image Codec",
+        0, L"HPCMGuiWindow", L"HPCM v2.1 — Neural Image Codec",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 650, 480, nullptr, nullptr, hInst, nullptr);
 

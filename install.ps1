@@ -27,7 +27,7 @@ function Write-Ok([string]$Msg)   { Write-Host "  [OK] $Msg" -ForegroundColor Gr
 function Write-Warn([string]$Msg) { Write-Host "  [!] $Msg" -ForegroundColor Yellow }
 
 Write-Host ""
-Write-Host "  HPCM v2 - Native GPU (D3D12 SM6.4) & CPU (AVX2) Neural Image Codec" -ForegroundColor White
+Write-Host "  HPCM v2.1 - Native GPU (CUDA PTX / D3D12 SM6.4) & Multi-ISA CPU Neural Image Codec" -ForegroundColor White
 Write-Host "  Install / Over-The-Air Updater" -ForegroundColor DarkGray
 Write-Host ""
 
@@ -46,7 +46,7 @@ $modelUrl = ""
 $localZip = ""
 
 if ($LocalBuildDir) {
-    $targetTag = "v2.0.0-local"
+    $targetTag = "v2.1.0-local"
     $localZip = Join-Path $LocalBuildDir "hpcm-win-x64.zip"
     if (-not (Test-Path $localZip)) { throw "Local release zip not found: $localZip" }
     Write-Step "Installing from local build: $LocalBuildDir"

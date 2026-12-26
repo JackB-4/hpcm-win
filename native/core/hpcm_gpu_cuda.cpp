@@ -1,0 +1,1205 @@
+// Zero-CUDA-Install NVIDIA GPU Engine for LIC-HPCM (CUDA Driver API via nvcuda.dll + Embedded PTX).
+// - ZERO CUDA Toolkit installation required (dynamically loads System32\nvcuda.dll at runtime).
+// - SM 8.0+ (RTX 30xx/40xx/50xx): INT8 Tensor Cores (mma.sync.m16n8k32 + ldmatrix + cp.async, 100+ TOPS!).
+// - SM 6.1+ (GTX 10xx/16xx/RTX 20xx): Universal NVIDIA DP4a fallback.
+// - Non-NVIDIA GPUs (AMD/Intel): LoadLibraryA("nvcuda.dll") fails cleanly -> auto-routes to D3D12 SM6.4!
+// - 100% BIT-EXACT cross-device bitstream compatibility with hpcm_cpu.cpp & hpcm_gpu_d3d12.cpp!
+#define NOMINMAX
+#pragma fp_contract(off)
+
+#include "../include/hpcm_engine.h"
+#include "../include/hpcm_profile.h"
+#include "cuda/hpcm_kernels_ptx.h"
+
+#include <windows.h>
+#include <immintrin.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace hpcm {
+
+namespace {
+
+// Minimal CUDA Driver API ABI definitions (zero dependency on cuda.h / cuda.lib!)
+using CUresult    = int;
+using CUdevice    = int;
+using CUdeviceptr = uint64_t;
+using CUcontext   = void*;
+using CUmodule    = void*;
+using CUfunction  = void*;
+using CUstream    = void*;
+using CUevent     = void*;
+
+static constexpr CUresult CUDA_SUCCESS = 0;
+static constexpr unsigned int CU_STREAM_NON_BLOCKING = 0x1;
+static constexpr unsigned int CU_EVENT_DISABLE_TIMING = 0x2;
+static constexpr int CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75;
+static constexpr int CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76;
+
+struct CudaDriverApi {
+    HMODULE dll = nullptr;
+
+    CUresult (WINAPI *cuInit)(unsigned int) = nullptr;
+    CUresult (WINAPI *cuDeviceGetCount)(int*) = nullptr;
+    CUresult (WINAPI *cuDeviceGet)(CUdevice*, int) = nullptr;
+    CUresult (WINAPI *cuDeviceGetName)(char*, int, CUdevice) = nullptr;
+    CUresult (WINAPI *cuDeviceGetAttribute)(int*, int, CUdevice) = nullptr;
+    CUresult (WINAPI *cuCtxCreate)(CUcontext*, unsigned int, CUdevice) = nullptr;
+    CUresult (WINAPI *cuCtxDestroy)(CUcontext) = nullptr;
+    CUresult (WINAPI *cuCtxSetCurrent)(CUcontext) = nullptr;
+    CUresult (WINAPI *cuCtxSynchronize)(void) = nullptr;
+    CUresult (WINAPI *cuModuleLoadData)(CUmodule*, const void*) = nullptr;
+    CUresult (WINAPI *cuModuleUnload)(CUmodule) = nullptr;
+    CUresult (WINAPI *cuModuleGetFunction)(CUfunction*, CUmodule, const char*) = nullptr;
+    CUresult (WINAPI *cuMemAlloc)(CUdeviceptr*, size_t) = nullptr;
+    CUresult (WINAPI *cuMemFree)(CUdeviceptr) = nullptr;
+    CUresult (WINAPI *cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream) = nullptr;
+    CUresult (WINAPI *cuMemHostAlloc)(void**, size_t, unsigned int) = nullptr;
+    CUresult (WINAPI *cuMemFreeHost)(void*) = nullptr;
+    CUresult (WINAPI *cuMemcpyHtoD)(CUdeviceptr, const void*, size_t) = nullptr;
+    CUresult (WINAPI *cuMemcpyDtoH)(void*, CUdeviceptr, size_t) = nullptr;
+    CUresult (WINAPI *cuMemcpyHtoDAsync)(CUdeviceptr, const void*, size_t, CUstream) = nullptr;
+    CUresult (WINAPI *cuMemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream) = nullptr;
+    CUresult (WINAPI *cuMemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream) = nullptr;
+    CUresult (WINAPI *cuStreamCreate)(CUstream*, unsigned int) = nullptr;
+    CUresult (WINAPI *cuStreamDestroy)(CUstream) = nullptr;
+    CUresult (WINAPI *cuStreamSynchronize)(CUstream) = nullptr;
+    CUresult (WINAPI *cuStreamWaitEvent)(CUstream, CUevent, unsigned int) = nullptr;
+    CUresult (WINAPI *cuEventCreate)(CUevent*, unsigned int) = nullptr;
+    CUresult (WINAPI *cuEventDestroy)(CUevent) = nullptr;
+    CUresult (WINAPI *cuEventRecord)(CUevent, CUstream) = nullptr;
+    CUresult (WINAPI *cuEventSynchronize)(CUevent) = nullptr;
+    CUresult (WINAPI *cuLaunchKernel)(
+        CUfunction, unsigned int, unsigned int, unsigned int,
+        unsigned int, unsigned int, unsigned int,
+        unsigned int, CUstream, void**, void**) = nullptr;
+
+    bool load() {
+        dll = LoadLibraryA("nvcuda.dll");
+        if (!dll) return false;
+        auto get = [&](auto& fn, const char* name) -> bool {
+            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetProcAddress(dll, name));
+            return fn != nullptr;
+        };
+        return get(cuInit, "cuInit") &&
+               get(cuDeviceGetCount, "cuDeviceGetCount") &&
+               get(cuDeviceGet, "cuDeviceGet") &&
+               get(cuDeviceGetName, "cuDeviceGetName") &&
+               get(cuDeviceGetAttribute, "cuDeviceGetAttribute") &&
+               get(cuCtxCreate, "cuCtxCreate_v2") &&
+               get(cuCtxDestroy, "cuCtxDestroy_v2") &&
+               get(cuCtxSetCurrent, "cuCtxSetCurrent") &&
+               get(cuCtxSynchronize, "cuCtxSynchronize") &&
+               get(cuModuleLoadData, "cuModuleLoadData") &&
+               get(cuModuleUnload, "cuModuleUnload") &&
+               get(cuModuleGetFunction, "cuModuleGetFunction") &&
+               get(cuMemAlloc, "cuMemAlloc_v2") &&
+               get(cuMemFree, "cuMemFree_v2") &&
+               get(cuMemsetD8Async, "cuMemsetD8Async") &&
+               get(cuMemHostAlloc, "cuMemHostAlloc") &&
+               get(cuMemFreeHost, "cuMemFreeHost") &&
+               get(cuMemcpyHtoD, "cuMemcpyHtoD_v2") &&
+               get(cuMemcpyDtoH, "cuMemcpyDtoH_v2") &&
+               get(cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2") &&
+               get(cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2") &&
+               get(cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2") &&
+               get(cuStreamCreate, "cuStreamCreate") &&
+               get(cuStreamDestroy, "cuStreamDestroy_v2") &&
+               get(cuStreamSynchronize, "cuStreamSynchronize") &&
+               get(cuStreamWaitEvent, "cuStreamWaitEvent") &&
+               get(cuEventCreate, "cuEventCreate") &&
+               get(cuEventDestroy, "cuEventDestroy_v2") &&
+               get(cuEventRecord, "cuEventRecord") &&
+               get(cuEventSynchronize, "cuEventSynchronize") &&
+               get(cuLaunchKernel, "cuLaunchKernel");
+    }
+
+    ~CudaDriverApi() {
+        if (dll) FreeLibrary(dll);
+    }
+};
+
+// Decompress embedded XPRESS_HUFF PTX via built-in Windows ntdll.dll (0 external deps!)
+static bool decompress_xpress_huff(const uint8_t* comp, size_t comp_sz, size_t raw_sz, std::vector<char>& out) {
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (!ntdll) return false;
+    using RtlGetWsFn = LONG (NTAPI*)(USHORT, PULONG, PULONG);
+    using RtlDecompExFn = LONG (NTAPI*)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG, PVOID);
+    auto pGetWs = reinterpret_cast<RtlGetWsFn>(GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize"));
+    auto pDecEx = reinterpret_cast<RtlDecompExFn>(GetProcAddress(ntdll, "RtlDecompressBufferEx"));
+    if (!pGetWs || !pDecEx) return false;
+
+    const USHORT FMT = 0x0004; // COMPRESSION_FORMAT_XPRESS_HUFF
+    ULONG ws_buf = 0, ws_frag = 0;
+    if (pGetWs(FMT, &ws_buf, &ws_frag) != 0) return false;
+    std::vector<uint8_t> ws(ws_frag);
+    out.resize(raw_sz + 1, 0);
+    ULONG out_sz = 0;
+    LONG rc = pDecEx(FMT, reinterpret_cast<PUCHAR>(out.data()), (ULONG)raw_sz,
+                     const_cast<PUCHAR>(comp), (ULONG)comp_sz, &out_sz, ws.data());
+    return rc == 0 && out_sz == raw_sz;
+}
+
+static inline uint64_t align256(uint64_t v) { return (v + 255ull) & ~255ull; }
+
+static inline int32_t round_even_i32(float x) {
+    return _mm_cvtss_si32(_mm_set_ss(x));
+}
+
+struct CuBuf {
+    CUdeviceptr ptr = 0;
+    size_t bytes = 0;
+};
+
+struct CuPinned {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+};
+
+struct CuQLinear {
+    uint32_t N = 0, K = 0;
+    CUdeviceptr w = 0, s = 0, ws = 0, b = 0;
+};
+
+struct CuPConvRB {
+    uint32_t C = 0, N1 = 0;
+    CuQLinear pconv, c1, c2;
+};
+
+struct CuDWConvRB {
+    uint32_t C = 0;
+    CUdeviceptr dw_w = 0, dw_b = 0;
+    CuQLinear c1, c2;
+};
+
+struct CuCrossAttn {
+    uint32_t C = 640, ws = 8, heads = 32;
+    CuQLinear q, k, v, o;
+};
+
+class HpcmGpuCudaBackend final : public HpcmBackend {
+public:
+    explicit HpcmGpuCudaBackend(const HpcmModel& model) : m_(model) {}
+
+    ~HpcmGpuCudaBackend() override {
+        if (ctx_) {
+            cu_.cuCtxSetCurrent(ctx_);
+            cu_.cuCtxSynchronize();
+            auto free_buf = [&](CuBuf& b) { if (b.ptr) { cu_.cuMemFree(b.ptr); b.ptr = 0; } };
+            auto free_pin = [&](CuPinned& p) { if (p.ptr) { cu_.cuMemFreeHost(p.ptr); p.ptr = 0; } };
+            free_buf(weight_buf_);
+            free_buf(q_i8_); free_buf(q_sc_); free_buf(q_mn_);
+            free_buf(tmp_n1_); free_buf(tmp2_); free_buf(pack_buf_);
+            free_buf(buf_a_); free_buf(buf_b_); free_buf(rgb_in_); free_buf(rgba_out_);
+            free_buf(y_gpu_); free_buf(y_s2_g_); free_buf(y_s1_g_); free_buf(common_g_);
+            free_buf(attn_q_); free_buf(attn_k_); free_buf(attn_v_); free_buf(attn_o_);
+            free_buf(ctx_next_g_); free_buf(ctx_out_g_); free_buf(ctx_new_g_); free_buf(yhat_g_);
+            free_buf(yhat_s1_g_); free_buf(yhat_s2_g_);
+            free_buf(enc_yq_g_); free_buf(enc_sidx_g_);
+            free_buf(dec_sidx_g_); free_buf(dec_yq_g_);
+            free_pin(pin_rgb_); free_pin(pin_rgba_);
+            free_pin(pin_z_); free_pin(pin_yq_); free_pin(pin_sidx_);
+            for (auto& ev : ev_enc_) if (ev) cu_.cuEventDestroy(ev);
+            if (ev_sidx_ready_) cu_.cuEventDestroy(ev_sidx_ready_);
+            if (ev_sidx_copied_) cu_.cuEventDestroy(ev_sidx_copied_);
+            if (ev_yq_copied_) cu_.cuEventDestroy(ev_yq_copied_);
+            if (stream_main_) cu_.cuStreamDestroy(stream_main_);
+            if (stream_xfer_) cu_.cuStreamDestroy(stream_xfer_);
+            if (mod_common_) cu_.cuModuleUnload(mod_common_);
+            if (mod_gemm_) cu_.cuModuleUnload(mod_gemm_);
+            cu_.cuCtxDestroy(ctx_);
+            ctx_ = nullptr;
+        }
+    }
+
+    bool init(std::string& err) {
+        if (!cu_.load()) {
+            err = "nvcuda.dll not available";
+            return false;
+        }
+        if (cu_.cuInit(0) != CUDA_SUCCESS) {
+            err = "cuInit failed";
+            return false;
+        }
+        int dev_count = 0;
+        if (cu_.cuDeviceGetCount(&dev_count) != CUDA_SUCCESS || dev_count <= 0) {
+            err = "No NVIDIA CUDA devices found";
+            return false;
+        }
+        // Pick highest compute capability NVIDIA GPU
+        CUdevice best_dev = 0;
+        int best_cc = 0;
+        for (int i = 0; i < dev_count; ++i) {
+            CUdevice d = 0;
+            if (cu_.cuDeviceGet(&d, i) != CUDA_SUCCESS) continue;
+            int maj = 0, mn = 0;
+            cu_.cuDeviceGetAttribute(&maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, d);
+            cu_.cuDeviceGetAttribute(&mn,  CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, d);
+            int cc = maj * 10 + mn;
+            if (cc > best_cc) { best_cc = cc; best_dev = d; }
+        }
+        if (best_cc < 61) {
+            err = "NVIDIA GPU compute capability < 6.1 (falling back to D3D12)";
+            return false;
+        }
+        if (std::getenv("HPCM_FORCE_SM61") && best_cc >= 80) best_cc = 61;
+        cc_ = best_cc;
+        char name_buf[128] = {};
+        cu_.cuDeviceGetName(name_buf, sizeof(name_buf), best_dev);
+        dev_name_ = std::string(name_buf) + (cc_ >= 80 ? " (CUDA Tensor Core INT8)" : " (CUDA DP4a INT8)");
+
+        if (cu_.cuCtxCreate(&ctx_, 0, best_dev) != CUDA_SUCCESS) {
+            err = "cuCtxCreate failed";
+            return false;
+        }
+
+        // Decompress and JIT-load embedded PTX modules (cached by NVIDIA driver!)
+        std::vector<char> ptx_common, ptx_gemm;
+        if (!decompress_xpress_huff(hpcm_ptx::ptx_common_comp, hpcm_ptx::ptx_common_comp_size,
+                                    hpcm_ptx::ptx_common_raw_size, ptx_common)) {
+            err = "Failed to decompress common PTX";
+            return false;
+        }
+        const uint8_t* g_comp = (cc_ >= 80) ? hpcm_ptx::ptx_gemm_sm80_comp : hpcm_ptx::ptx_gemm_sm61_comp;
+        size_t g_csz = (cc_ >= 80) ? hpcm_ptx::ptx_gemm_sm80_comp_size : hpcm_ptx::ptx_gemm_sm61_comp_size;
+        size_t g_rsz = (cc_ >= 80) ? hpcm_ptx::ptx_gemm_sm80_raw_size  : hpcm_ptx::ptx_gemm_sm61_raw_size;
+        if (!decompress_xpress_huff(g_comp, g_csz, g_rsz, ptx_gemm)) {
+            err = "Failed to decompress GEMM PTX";
+            return false;
+        }
+
+        if (cu_.cuModuleLoadData(&mod_common_, ptx_common.data()) != CUDA_SUCCESS ||
+            cu_.cuModuleLoadData(&mod_gemm_,   ptx_gemm.data())   != CUDA_SUCCESS) {
+            err = "cuModuleLoadData failed (update NVIDIA driver)";
+            return false;
+        }
+
+        auto get_fn = [&](CUmodule mod, CUfunction& fn, const char* name) -> bool {
+            return cu_.cuModuleGetFunction(&fn, mod, name) == CUDA_SUCCESS;
+        };
+        if (!get_fn(mod_gemm_,   fn_gemm128_,       "gemm_i8_128x128")            ||
+            !get_fn(mod_gemm_,   fn_gemm64_,        "gemm_i8_64x64")              ||
+            !get_fn(mod_common_, fn_quant_warp_,    "k_quant_act_warp")           ||
+            !get_fn(mod_common_, fn_quant_block_,   "k_quant_act_block")          ||
+            !get_fn(mod_common_, fn_im2col_q_,      "k_im2col_quant_pconv_warp")  ||
+            !get_fn(mod_common_, fn_merge_q_,       "k_merge_quant_pconv_warp")   ||
+            !get_fn(mod_common_, fn_pack2_q_,       "k_pack2x2_quant")            ||
+            !get_fn(mod_common_, fn_unpack2_,       "k_unpack2x2")                ||
+            !get_fn(mod_common_, fn_cat960_q_,      "k_concat960_quant")          ||
+            !get_fn(mod_common_, fn_dw960_q_,       "k_dwconv3x3_quant_960")      ||
+            !get_fn(mod_common_, fn_conv4_u8_f16_,  "k_conv4x4_down_u8_f16")      ||
+            !get_fn(mod_common_, fn_quant_f16_w_,   "k_quant_act_f16_warp")       ||
+            !get_fn(mod_common_, fn_quant_f16_b_,   "k_quant_act_f16_block")      ||
+            !get_fn(mod_common_, fn_im2col_q_f16_,  "k_im2col_quant_pconv_f16_warp") ||
+            !get_fn(mod_common_, fn_merge_q_f16_,   "k_merge_quant_pconv_f16_warp")  ||
+            !get_fn(mod_common_, fn_pack2_q_f16_,   "k_pack2x2_quant_f16")        ||
+            !get_fn(mod_common_, fn_unpack2_f16_,   "k_unpack2x2_f16")            ||
+            !get_fn(mod_common_, fn_deconv4_u8_f16_,"k_deconv4x4_up_u8_f16")      ||
+            !get_fn(mod_common_, fn_attn_,          "k_cross_attn")               ||
+            !get_fn(mod_common_, fn_extract_s1_,    "k_extract_s1_ctx")           ||
+            !get_fn(mod_common_, fn_extract_y_,     "k_extract_y_s1_s2")          ||
+            !get_fn(mod_common_, fn_trans_12_,      "k_trans_s1_to_s2")           ||
+            !get_fn(mod_common_, fn_trans_23_,      "k_trans_s2_to_s3")           ||
+            !get_fn(mod_common_, fn_enc_step_,      "k_encode_step")              ||
+            !get_fn(mod_common_, fn_gather_sidx_,   "k_gather_step_sidx")         ||
+            !get_fn(mod_common_, fn_scatter_yq_,    "k_scatter_yq_add_mn")) {
+            err = "cuModuleGetFunction failed for embedded PTX";
+            return false;
+        }
+
+        if (cu_.cuStreamCreate(&stream_main_, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS ||
+            cu_.cuStreamCreate(&stream_xfer_, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) {
+            err = "cuStreamCreate failed";
+            return false;
+        }
+        cu_.cuEventCreate(&ev_sidx_ready_,  CU_EVENT_DISABLE_TIMING);
+        cu_.cuEventCreate(&ev_sidx_copied_, CU_EVENT_DISABLE_TIMING);
+        cu_.cuEventCreate(&ev_yq_copied_,   CU_EVENT_DISABLE_TIMING);
+        for (auto& ev : ev_enc_) cu_.cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING);
+
+        if (!upload_all_weights(err)) return false;
+        return true;
+    }
+
+    bool is_gpu() const override { return true; }
+    std::string device_name() const override { return dev_name_; }
+
+    // ---- Buffer Management ----
+
+    bool ensure_buf(CuBuf& b, size_t bytes) {
+        size_t sz = (size_t)align256(std::max<size_t>(bytes, 256));
+        if (b.ptr && b.bytes >= sz) return true;
+        if (b.ptr) { cu_.cuMemFree(b.ptr); b.ptr = 0; b.bytes = 0; }
+        if (cu_.cuMemAlloc(&b.ptr, sz) != CUDA_SUCCESS) return false;
+        b.bytes = sz;
+        return true;
+    }
+
+    bool ensure_pinned(CuPinned& p, size_t bytes) {
+        size_t sz = (size_t)align256(std::max<size_t>(bytes, 4096));
+        if (p.ptr && p.bytes >= sz) return true;
+        if (p.ptr) { cu_.cuMemFreeHost(p.ptr); p.ptr = nullptr; p.bytes = 0; }
+        if (cu_.cuMemHostAlloc(&p.ptr, sz, 0) != CUDA_SUCCESS) return false;
+        p.bytes = sz;
+        return true;
+    }
+
+    bool upload_all_weights(std::string& err) {
+        std::vector<uint8_t> blob;
+        blob.reserve(96 * 1024 * 1024);
+
+        auto push_bytes = [&](const void* ptr, size_t nbytes) -> uint64_t {
+            uint64_t off = align256(blob.size());
+            blob.resize((size_t)(off + nbytes), 0);
+            std::memcpy(blob.data() + off, ptr, nbytes);
+            return off;
+        };
+
+        struct PQL { CuQLinear* dst; uint64_t w, s, ws, b; };
+        struct PDW { CuDWConvRB* dst; uint64_t dw_w, dw_b; };
+        std::vector<PQL> pqls;
+        std::vector<PDW> pdws;
+
+        auto stage_ql = [&](const QLinearWeights& src, CuQLinear& dst) {
+            dst.N = (uint32_t)src.N; dst.K = (uint32_t)src.K;
+            pqls.push_back({&dst,
+                push_bytes(src.w_raw,  (size_t)src.N * src.K),
+                push_bytes(src.scale,  (size_t)src.N * sizeof(float)),
+                push_bytes(src.wsum_s, (size_t)src.N * sizeof(float)),
+                push_bytes(src.bias,   (size_t)src.N * sizeof(float))});
+        };
+        auto stage_pconv = [&](const PConvRBWeights& src, CuPConvRB& dst) {
+            dst.C = (uint32_t)src.C; dst.N1 = (uint32_t)src.N1;
+            stage_ql(src.pconv, dst.pconv); stage_ql(src.c1, dst.c1); stage_ql(src.c2, dst.c2);
+        };
+        auto stage_dw = [&](const DWConvRBWeights& src, CuDWConvRB& dst) {
+            dst.C = (uint32_t)src.C;
+            pdws.push_back({&dst,
+                push_bytes(src.dw_w, (size_t)9 * src.C * sizeof(float)),
+                push_bytes(src.dw_b, (size_t)src.C * sizeof(float))});
+            stage_ql(src.c1, dst.c1); stage_ql(src.c2, dst.c2);
+        };
+
+        uint64_t off_ga_c0_w = push_bytes(m_.ga_c0_w, 96 * 48 * sizeof(float));
+        uint64_t off_ga_c0_b = push_bytes(m_.ga_c0_b, 96 * sizeof(float));
+        stage_pconv(m_.ga_rb0, ga_rb0_); stage_pconv(m_.ga_rb1, ga_rb1_);
+        stage_ql(m_.ga_d1, ga_d1_);
+        stage_pconv(m_.ga_rb2, ga_rb2_); stage_pconv(m_.ga_rb3, ga_rb3_);
+        stage_ql(m_.ga_d2, ga_d2_);
+        ga_rbm_.resize(m_.ga_rbm.size());
+        for (size_t i = 0; i < m_.ga_rbm.size(); ++i) stage_pconv(m_.ga_rbm[i], ga_rbm_[i]);
+        stage_ql(m_.ga_d3, ga_d3_);
+
+        stage_ql(m_.gs_u0, gs_u0_);
+        gs_rbm_.resize(m_.gs_rbm.size());
+        for (size_t i = 0; i < m_.gs_rbm.size(); ++i) stage_pconv(m_.gs_rbm[i], gs_rbm_[i]);
+        stage_ql(m_.gs_u1, gs_u1_);
+        stage_pconv(m_.gs_rb0, gs_rb0_); stage_pconv(m_.gs_rb1, gs_rb1_);
+        stage_ql(m_.gs_u2, gs_u2_);
+        stage_pconv(m_.gs_rb2, gs_rb2_); stage_pconv(m_.gs_rb3, gs_rb3_);
+        uint64_t off_gs_cl_w = push_bytes(m_.gs_cl_w, 3 * 16 * 96 * sizeof(float));
+        uint64_t off_gs_cl_b = push_bytes(m_.gs_cl_b, 3 * sizeof(float));
+
+        stage_pconv(m_.ha_rb0, ha_rb0_); stage_ql(m_.ha_d1, ha_d1_);
+        stage_pconv(m_.ha_rb1, ha_rb1_); stage_pconv(m_.ha_rb2, ha_rb2_); stage_pconv(m_.ha_rb3, ha_rb3_);
+        stage_ql(m_.ha_d2, ha_d2_);
+
+        stage_ql(m_.hs_u0, hs_u0_);
+        stage_pconv(m_.hs_rb0, hs_rb0_); stage_pconv(m_.hs_rb1, hs_rb1_); stage_pconv(m_.hs_rb2, hs_rb2_);
+        stage_ql(m_.hs_u1, hs_u1_);
+        stage_pconv(m_.hs_rb3, hs_rb3_);
+
+        sp12_b1_.resize(m_.sp12_b1.size());
+        for (size_t i = 0; i < m_.sp12_b1.size(); ++i) stage_dw(m_.sp12_b1[i], sp12_b1_[i]);
+        sp12_b2_.resize(m_.sp12_b2.size());
+        for (size_t i = 0; i < m_.sp12_b2.size(); ++i) stage_dw(m_.sp12_b2[i], sp12_b2_[i]);
+        stage_ql(m_.sp12_out, sp12_out_);
+
+        sp3_b1_.resize(m_.sp3_b1.size());
+        for (size_t i = 0; i < m_.sp3_b1.size(); ++i) stage_dw(m_.sp3_b1[i], sp3_b1_[i]);
+        sp3_b2_.resize(m_.sp3_b2.size());
+        for (size_t i = 0; i < m_.sp3_b2.size(); ++i) stage_dw(m_.sp3_b2[i], sp3_b2_[i]);
+        stage_ql(m_.sp3_out, sp3_out_);
+
+        stage_ql(m_.adp_s1[0], adp_s1_[0]);
+        for (int i = 0; i < 3; ++i) stage_ql(m_.adp_s2[i], adp_s2_[i]);
+        for (int i = 0; i < 6; ++i) stage_ql(m_.adp_s3[i], adp_s3_[i]);
+
+        uint64_t off_adapt[10];
+        for (int i = 0; i < 10; ++i) off_adapt[i] = push_bytes(m_.adaptive_params + i * 960, 960 * sizeof(float));
+
+        auto stage_attn = [&](const CrossAttnWeights& s, CuCrossAttn& d) {
+            d.C = (uint32_t)s.C; d.ws = (uint32_t)s.window_size; d.heads = (uint32_t)s.num_heads;
+            stage_ql(s.q, d.q); stage_ql(s.k, d.k); stage_ql(s.v, d.v); stage_ql(s.o, d.o);
+        };
+        stage_attn(m_.attn_s1, attn_s1_);
+        stage_attn(m_.attn_s2, attn_s2_);
+        stage_attn(m_.attn_s3, attn_s3_);
+
+        stage_ql(m_.ctx0, ctx0_);
+        stage_ql(m_.ctx1, ctx1_);
+
+        uint64_t off_scale_tbl = push_bytes(m_.scale_lookup.table, 64 * sizeof(float));
+
+        if (!ensure_buf(weight_buf_, blob.size())) { err = "cuMemAlloc weights failed"; return false; }
+        if (cu_.cuMemcpyHtoD(weight_buf_.ptr, blob.data(), blob.size()) != CUDA_SUCCESS) {
+            err = "cuMemcpyHtoD weights failed"; return false;
+        }
+
+        CUdeviceptr base = weight_buf_.ptr;
+        for (auto& pq : pqls) {
+            pq.dst->w = base + pq.w; pq.dst->s = base + pq.s;
+            pq.dst->ws = base + pq.ws; pq.dst->b = base + pq.b;
+        }
+        for (auto& pd : pdws) {
+            pd.dst->dw_w = base + pd.dw_w; pd.dst->dw_b = base + pd.dw_b;
+        }
+        ga_c0_w_ = base + off_ga_c0_w; ga_c0_b_ = base + off_ga_c0_b;
+        gs_cl_w_ = base + off_gs_cl_w; gs_cl_b_ = base + off_gs_cl_b;
+        scale_tbl_ = base + off_scale_tbl;
+        for (int i = 0; i < 10; ++i) adapt_[i] = base + off_adapt[i];
+        return true;
+    }
+
+    // ---- Kernel Launch Primitives ----
+
+    void launch_gemm_prequant(uint32_t M, const CuQLinear& W, CUdeviceptr out_ptr,
+                              uint32_t flags = 0, CUdeviceptr res_ptr = 0, CUdeviceptr adapt_ptr = 0,
+                              uint32_t out_stride = 0, uint32_t out_offset = 0) {
+        CUdeviceptr res_p = res_ptr ? res_ptr : W.b;
+        CUdeviceptr adp_p = adapt_ptr ? adapt_ptr : W.b;
+        uint32_t N = W.N, K = W.K;
+        void* args[] = {
+            &q_i8_.ptr, (void*)&W.w, &q_sc_.ptr, &q_mn_.ptr,
+            (void*)&W.s, (void*)&W.ws, (void*)&W.b, &res_p, &adp_p, &out_ptr,
+            &M, &N, &K, &flags, &out_stride, &out_offset
+        };
+        // Smart tile selection (empirically tuned on RTX 3070!):
+        // 64x64 wins when N <= 768 or M <= 512 (4 CTAs/SM, minimal tile waste); 128x128 wins for large 960/1920 layers (95-107 TOPS)!
+        if (N <= 768u || M <= 512u) {
+            cu_.cuLaunchKernel(fn_gemm64_, (N + 63u) / 64u, (M + 63u) / 64u, 1, 128, 1, 1, 0, stream_main_, args, nullptr);
+        } else {
+            cu_.cuLaunchKernel(fn_gemm128_, (N + 127u) / 128u, (M + 127u) / 128u, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+        }
+    }
+
+    void launch_quant_act(CUdeviceptr x_ptr, uint32_t M, uint32_t K_in, uint32_t K_pad) {
+        ensure_buf(q_i8_, (size_t)M * K_pad);
+        ensure_buf(q_sc_, (size_t)M * 4);
+        ensure_buf(q_mn_, (size_t)M * 4);
+        void* args[] = { &x_ptr, &q_i8_.ptr, &q_sc_.ptr, &q_mn_.ptr, &M, &K_in, &K_pad };
+        if (K_in <= 512u) {
+            cu_.cuLaunchKernel(fn_quant_warp_, (M + 7u) / 8u, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+        } else {
+            cu_.cuLaunchKernel(fn_quant_block_, M, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+        }
+    }
+
+    void launch_qlinear(CUdeviceptr x_ptr, uint32_t M, const CuQLinear& W, CUdeviceptr out_ptr,
+                        uint32_t flags = 0, CUdeviceptr res_ptr = 0, CUdeviceptr adapt_ptr = 0,
+                        uint32_t K_in_override = 0, uint32_t out_stride = 0, uint32_t out_offset = 0) {
+        uint32_t K_in = (K_in_override > 0) ? K_in_override : W.K;
+        launch_quant_act(x_ptr, M, K_in, W.K);
+        launch_gemm_prequant(M, W, out_ptr, flags, res_ptr, adapt_ptr, out_stride, out_offset);
+    }
+
+    void launch_conv2x2_down(CUdeviceptr in_ptr, uint32_t H, uint32_t W, uint32_t Cin, const CuQLinear& Wq, CUdeviceptr out_ptr) {
+        uint32_t M = (H / 2u) * (W / 2u);
+        ensure_buf(q_i8_, (size_t)M * Wq.K);
+        ensure_buf(q_sc_, (size_t)M * 4);
+        ensure_buf(q_mn_, (size_t)M * 4);
+        void* args[] = { &in_ptr, &q_i8_.ptr, &q_sc_.ptr, &q_mn_.ptr, &H, &W, &Cin };
+        cu_.cuLaunchKernel(fn_pack2_q_, M, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+        launch_gemm_prequant(M, Wq, out_ptr);
+    }
+
+    void launch_deconv2x2_up(CUdeviceptr in_ptr, uint32_t H, uint32_t W, uint32_t Cout, const CuQLinear& Wq, CUdeviceptr out_ptr) {
+        uint32_t M = H * W;
+        ensure_buf(pack_buf_, (size_t)M * 4u * Cout * 4u);
+        launch_qlinear(in_ptr, M, Wq, pack_buf_.ptr);
+        uint32_t total = M * 4u * (Cout / 4u);
+        void* args[] = { &pack_buf_.ptr, &out_ptr, &H, &W, &Cout };
+        cu_.cuLaunchKernel(fn_unpack2_, (total + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+    }
+
+    // Zero-im2col, zero-copy-x PConvRB! Saves >1 GB VRAM traffic per block at 1080p!
+    void launch_pconv_rb(CuBuf& x_buf, uint32_t H, uint32_t W, const CuPConvRB& rb) {
+        uint32_t C = rb.C, N1 = rb.N1;
+        uint32_t M = H * W;
+        ensure_buf(tmp_n1_, (size_t)M * N1 * 4u);
+
+        // 1. Fused im2col(3x3, N1) + quant_act -> gemm(pconv) -> tmp_n1_[M, N1] (row-stripped to bound q_i8 VRAM!)
+        uint32_t strip_rows = std::max(1u, std::min(H, 65536u / std::max(1u, W)));
+        for (uint32_t y0 = 0; y0 < H; y0 += strip_rows) {
+            uint32_t rows = std::min(strip_rows, H - y0);
+            uint32_t ms = rows * W;
+            ensure_buf(q_i8_, (size_t)ms * rb.pconv.K);
+            ensure_buf(q_sc_, (size_t)ms * 4u);
+            ensure_buf(q_mn_, (size_t)ms * 4u);
+            uint32_t K_pad = rb.pconv.K;
+            void* args[] = { &x_buf.ptr, &q_i8_.ptr, &q_sc_.ptr, &q_mn_.ptr, &H, &W, &C, &N1, &K_pad, &y0, &rows };
+            cu_.cuLaunchKernel(fn_im2col_q_, (ms + 7u) / 8u, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+            CUdeviceptr dst_n1 = tmp_n1_.ptr + (size_t)y0 * W * N1 * 4u;
+            launch_gemm_prequant(ms, rb.pconv, dst_n1);
+        }
+
+        // 2. Chunked: fused merge_quant([tmp_n1, x]) -> c1(LReLU) -> c2(+Res x)
+        uint32_t chunk_m = std::min(M, 65536u);
+        ensure_buf(tmp2_, (size_t)chunk_m * rb.c1.N * 4u);
+        for (uint32_t m0 = 0; m0 < M; m0 += chunk_m) {
+            uint32_t cm = std::min(chunk_m, M - m0);
+            ensure_buf(q_i8_, (size_t)cm * C);
+            ensure_buf(q_sc_, (size_t)cm * 4u);
+            ensure_buf(q_mn_, (size_t)cm * 4u);
+            CUdeviceptr p_n1 = tmp_n1_.ptr + (size_t)m0 * N1 * 4u;
+            CUdeviceptr p_x  = x_buf.ptr   + (size_t)m0 * C * 4u;
+            void* margs[] = { &p_n1, &p_x, &q_i8_.ptr, &q_sc_.ptr, &q_mn_.ptr, &cm, &C, &N1 };
+            cu_.cuLaunchKernel(fn_merge_q_, (cm + 7u) / 8u, 1, 1, 256, 1, 1, 0, stream_main_, margs, nullptr);
+
+            launch_gemm_prequant(cm, rb.c1, tmp2_.ptr, 1u); // LeakyReLU
+            launch_qlinear(tmp2_.ptr, cm, rb.c2, p_x, 2u, p_x); // + Residual x
+        }
+    }
+
+    // Fused DWConv3x3(960)+quant_act + fused (+Res)*Adapt epilogue! (ZERO tmp1 buffer, ZERO mul_channel!)
+    void launch_dwconv_rb(CuBuf& x_buf, uint32_t H, uint32_t W, const CuDWConvRB& rb, CUdeviceptr post_mul = 0) {
+        uint32_t M = H * W;
+        ensure_buf(q_i8_, (size_t)M * 960u);
+        ensure_buf(q_sc_, (size_t)M * 4u);
+        ensure_buf(q_mn_, (size_t)M * 4u);
+        ensure_buf(tmp2_, (size_t)M * rb.c1.N * 4u);
+
+        void* dargs[] = { &x_buf.ptr, (void*)&rb.dw_w, (void*)&rb.dw_b, &q_i8_.ptr, &q_sc_.ptr, &q_mn_.ptr, &H, &W };
+        cu_.cuLaunchKernel(fn_dw960_q_, (W + 7u) / 8u, H, 1, 256, 1, 1, 0, stream_main_, dargs, nullptr);
+
+        launch_gemm_prequant(M, rb.c1, tmp2_.ptr, 1u);
+        uint32_t flags = post_mul ? (2u | 4u) : 2u;
+        launch_qlinear(tmp2_.ptr, M, rb.c2, x_buf.ptr, flags, x_buf.ptr, post_mul);
+    }
+
+    void launch_spatial_prior(CuBuf& buf, uint32_t H, uint32_t W,
+                              const std::vector<CuDWConvRB>& b1,
+                              const std::vector<CuDWConvRB>& b2,
+                              const CuQLinear& out_conv,
+                              CUdeviceptr adapt_ptr,
+                              CuBuf& out_640) {
+        for (size_t k = 0; k < b1.size(); ++k) {
+            launch_dwconv_rb(buf, H, W, b1[k], (k + 1 == b1.size()) ? adapt_ptr : 0);
+        }
+        for (size_t k = 0; k < b2.size(); ++k) {
+            launch_dwconv_rb(buf, H, W, b2[k], 0);
+        }
+        launch_qlinear(buf.ptr, H * W, out_conv, out_640.ptr);
+    }
+
+    void launch_cross_attn(CuBuf& x_t, CuBuf& h_prev, uint32_t H, uint32_t W,
+                           const CuCrossAttn& a, CuBuf& h_out) {
+        uint32_t M = H * W;
+        size_t bytes = (size_t)M * a.C * 4u;
+        ensure_buf(attn_q_, bytes); ensure_buf(attn_k_, bytes);
+        ensure_buf(attn_v_, bytes); ensure_buf(attn_o_, bytes);
+
+        // Reuse quantized x_t for q & o, and quantized h_prev for k & v! (HALVES quant_act calls in cross_attn!!)
+        launch_quant_act(x_t.ptr, M, a.C, a.q.K);
+        launch_gemm_prequant(M, a.q, attn_q_.ptr);
+        launch_gemm_prequant(M, a.o, attn_o_.ptr);
+
+        launch_quant_act(h_prev.ptr, M, a.C, a.k.K);
+        launch_gemm_prequant(M, a.k, attn_k_.ptr);
+        launch_gemm_prequant(M, a.v, attn_v_.ptr);
+
+        float inv_sqrt = 1.0f / std::sqrt(20.0f);
+        uint32_t aC = a.C, aWin = a.ws, aHeads = a.heads;
+        uint32_t groups = (H / aWin) * (W / aWin) * aHeads;
+        void* args[] = { &attn_q_.ptr, &attn_k_.ptr, &attn_v_.ptr, &attn_o_.ptr, &h_out.ptr,
+                         &H, &W, &aC, &aWin, &aHeads, &inv_sqrt };
+        cu_.cuLaunchKernel(fn_attn_, groups, 1, 1, 64, 1, 1, 0, stream_main_, args, nullptr);
+    }
+
+    void launch_adaptor(CuBuf& ctx640, CuBuf& yhat320, uint32_t M, const CuQLinear& adp, CuBuf& out960) {
+        ensure_buf(q_i8_, (size_t)M * 960u);
+        ensure_buf(q_sc_, (size_t)M * 4u);
+        ensure_buf(q_mn_, (size_t)M * 4u);
+        void* args[] = { &ctx640.ptr, &yhat320.ptr, &q_i8_.ptr, &q_sc_.ptr, &q_mn_.ptr, &M };
+        cu_.cuLaunchKernel(fn_cat960_q_, M, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+        launch_gemm_prequant(M, adp, out960.ptr);
+    }
+
+    // ---- FP16 Transform Primitives for g_a & g_s (2x less VRAM traffic!) ----
+
+    void launch_quant_act_f16(CUdeviceptr x_ptr, uint32_t M, uint32_t K_in, uint32_t K_pad) {
+        ensure_buf(q_i8_, (size_t)M * K_pad);
+        ensure_buf(q_sc_, (size_t)M * 4u);
+        ensure_buf(q_mn_, (size_t)M * 4u);
+        void* args[] = { &x_ptr, &q_i8_.ptr, &q_sc_.ptr, &q_mn_.ptr, &M, &K_in, &K_pad };
+        if (K_in <= 512u) {
+            cu_.cuLaunchKernel(fn_quant_f16_w_, (M + 7u) / 8u, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+        } else {
+            cu_.cuLaunchKernel(fn_quant_f16_b_, M, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+        }
+    }
+
+    void launch_conv2x2_down_f16(CUdeviceptr in_ptr, uint32_t H, uint32_t W, uint32_t Cin, const CuQLinear& Wq, CUdeviceptr out_ptr, bool out_fp16) {
+        uint32_t M = (H / 2u) * (W / 2u);
+        ensure_buf(q_i8_, (size_t)M * Wq.K);
+        ensure_buf(q_sc_, (size_t)M * 4u);
+        ensure_buf(q_mn_, (size_t)M * 4u);
+        void* args[] = { &in_ptr, &q_i8_.ptr, &q_sc_.ptr, &q_mn_.ptr, &H, &W, &Cin };
+        cu_.cuLaunchKernel(fn_pack2_q_f16_, M, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+        launch_gemm_prequant(M, Wq, out_ptr, out_fp16 ? 8u : 0u);
+    }
+
+    void launch_deconv2x2_up_f16(CUdeviceptr in_ptr, uint32_t H, uint32_t W, uint32_t Cout, const CuQLinear& Wq, CUdeviceptr out_ptr, bool in_fp16) {
+        uint32_t M = H * W;
+        ensure_buf(pack_buf_, (size_t)M * 4u * Cout * 2u);
+        if (in_fp16) launch_quant_act_f16(in_ptr, M, Wq.K, Wq.K);
+        else         launch_quant_act(in_ptr, M, Wq.K, Wq.K);
+        launch_gemm_prequant(M, Wq, pack_buf_.ptr, 8u);
+        uint32_t total = M * 4u * (Cout / 4u);
+        void* args[] = { &pack_buf_.ptr, &out_ptr, &H, &W, &Cout };
+        cu_.cuLaunchKernel(fn_unpack2_f16_, (total + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+    }
+
+    void launch_pconv_rb_f16(CuBuf& x_buf, uint32_t H, uint32_t W, const CuPConvRB& rb) {
+        uint32_t C = rb.C, N1 = rb.N1, M = H * W;
+        ensure_buf(tmp_n1_, (size_t)M * N1 * 2u);
+
+        uint32_t strip_rows = std::max(1u, std::min(H, 65536u / std::max(1u, W)));
+        for (uint32_t y0 = 0; y0 < H; y0 += strip_rows) {
+            uint32_t rows = std::min(strip_rows, H - y0);
+            uint32_t ms = rows * W;
+            ensure_buf(q_i8_, (size_t)ms * rb.pconv.K);
+            ensure_buf(q_sc_, (size_t)ms * 4u);
+            ensure_buf(q_mn_, (size_t)ms * 4u);
+            uint32_t K_pad = rb.pconv.K;
+            void* args[] = { &x_buf.ptr, &q_i8_.ptr, &q_sc_.ptr, &q_mn_.ptr, &H, &W, &C, &N1, &K_pad, &y0, &rows };
+            cu_.cuLaunchKernel(fn_im2col_q_f16_, (ms + 7u) / 8u, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+            CUdeviceptr dst_n1 = tmp_n1_.ptr + (size_t)y0 * W * N1 * 2u;
+            launch_gemm_prequant(ms, rb.pconv, dst_n1, 8u);
+        }
+
+        uint32_t chunk_m = std::min(M, 65536u);
+        ensure_buf(tmp2_, (size_t)chunk_m * rb.c1.N * 2u);
+        for (uint32_t m0 = 0; m0 < M; m0 += chunk_m) {
+            uint32_t cm = std::min(chunk_m, M - m0);
+            ensure_buf(q_i8_, (size_t)cm * C);
+            ensure_buf(q_sc_, (size_t)cm * 4u);
+            ensure_buf(q_mn_, (size_t)cm * 4u);
+            CUdeviceptr p_n1 = tmp_n1_.ptr + (size_t)m0 * N1 * 2u;
+            CUdeviceptr p_x  = x_buf.ptr   + (size_t)m0 * C * 2u;
+            void* margs[] = { &p_n1, &p_x, &q_i8_.ptr, &q_sc_.ptr, &q_mn_.ptr, &cm, &C, &N1 };
+            cu_.cuLaunchKernel(fn_merge_q_f16_, (cm + 7u) / 8u, 1, 1, 256, 1, 1, 0, stream_main_, margs, nullptr);
+
+            launch_gemm_prequant(cm, rb.c1, tmp2_.ptr, 1u | 8u); // LeakyReLU + FP16 out
+            launch_quant_act_f16(tmp2_.ptr, cm, rb.c2.K, rb.c2.K);
+            launch_gemm_prequant(cm, rb.c2, p_x, 2u | 8u, p_x);  // + FP16 Res -> FP16 out
+        }
+    }
+
+    // ---- Subnetworks ----
+
+    void gpu_g_a(const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t stride, uint32_t Hp, uint32_t Wp) {
+        uint32_t pad_l = (Wp - w) / 2u, pad_t = (Hp - h) / 2u;
+        size_t rgb_bytes = (size_t)h * stride;
+        ensure_pinned(pin_rgb_, rgb_bytes);
+        ensure_buf(rgb_in_, rgb_bytes);
+        std::memcpy(pin_rgb_.ptr, rgb, rgb_bytes);
+        cu_.cuMemcpyHtoDAsync(rgb_in_.ptr, pin_rgb_.ptr, rgb_bytes, stream_main_);
+
+        uint32_t h1 = Hp / 2u, w1 = Wp / 2u;
+        ensure_buf(buf_b_, (size_t)h1 * w1 * 96u * 2u);
+        {
+            // Fused uint8 RGB + pad + conv4x4_down -> FP16 (ZERO float32 input image buffer!)
+            void* args[] = { &rgb_in_.ptr, &ga_c0_w_, &ga_c0_b_, &buf_b_.ptr, &w, &h, &stride, &Wp, &Hp, &pad_l, &pad_t };
+            cu_.cuLaunchKernel(fn_conv4_u8_f16_, (w1 + 7u) / 8u, h1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+        }
+        launch_pconv_rb_f16(buf_b_, h1, w1, ga_rb0_);
+        launch_pconv_rb_f16(buf_b_, h1, w1, ga_rb1_);
+
+        uint32_t h2 = h1 / 2u, w2 = w1 / 2u;
+        ensure_buf(buf_a_, (size_t)h2 * w2 * 192u * 2u);
+        launch_conv2x2_down_f16(buf_b_.ptr, h1, w1, 96u, ga_d1_, buf_a_.ptr, true);
+        launch_pconv_rb_f16(buf_a_, h2, w2, ga_rb2_);
+        launch_pconv_rb_f16(buf_a_, h2, w2, ga_rb3_);
+
+        uint32_t h3 = h2 / 2u, w3 = w2 / 2u;
+        ensure_buf(buf_b_, (size_t)h3 * w3 * 384u * 2u);
+        launch_conv2x2_down_f16(buf_a_.ptr, h2, w2, 192u, ga_d2_, buf_b_.ptr, true);
+        for (const auto& rb : ga_rbm_) launch_pconv_rb_f16(buf_b_, h3, w3, rb);
+
+        uint32_t h4 = h3 / 2u, w4 = w3 / 2u;
+        ensure_buf(y_gpu_, (size_t)h4 * w4 * 320u * 4u);
+        launch_conv2x2_down_f16(buf_b_.ptr, h3, w3, 384u, ga_d3_, y_gpu_.ptr, false); // FP32 output -> exact entropy!
+    }
+
+    void gpu_h_a(uint32_t Hy, uint32_t Wy, float* z_pinned) {
+        size_t y_bytes = (size_t)Hy * Wy * 320u * 4u;
+        ensure_buf(buf_a_, y_bytes);
+        cu_.cuMemcpyDtoDAsync(buf_a_.ptr, y_gpu_.ptr, y_bytes, stream_main_);
+
+        launch_pconv_rb(buf_a_, Hy, Wy, ha_rb0_);
+        uint32_t h1 = Hy / 2u, w1 = Wy / 2u;
+        ensure_buf(buf_b_, (size_t)h1 * w1 * 256u * 4u);
+        launch_conv2x2_down(buf_a_.ptr, Hy, Wy, 320u, ha_d1_, buf_b_.ptr);
+        launch_pconv_rb(buf_b_, h1, w1, ha_rb1_);
+        launch_pconv_rb(buf_b_, h1, w1, ha_rb2_);
+        launch_pconv_rb(buf_b_, h1, w1, ha_rb3_);
+
+        uint32_t h2 = h1 / 2u, w2 = w1 / 2u;
+        ensure_buf(buf_a_, (size_t)h2 * w2 * 256u * 4u);
+        launch_conv2x2_down(buf_b_.ptr, h1, w1, 256u, ha_d2_, buf_a_.ptr);
+
+        cu_.cuMemcpyDtoHAsync(z_pinned, buf_a_.ptr, (size_t)h2 * w2 * 256u * 4u, stream_main_);
+        cu_.cuStreamSynchronize(stream_main_);
+    }
+
+    void gpu_h_s(const float* z_hat_pinned, uint32_t Hz, uint32_t Wz) {
+        size_t z_bytes = (size_t)Hz * Wz * 256u * 4u;
+        ensure_buf(buf_a_, z_bytes);
+        cu_.cuMemcpyHtoDAsync(buf_a_.ptr, z_hat_pinned, z_bytes, stream_main_);
+
+        uint32_t h1 = Hz * 2u, w1 = Wz * 2u;
+        ensure_buf(buf_b_, (size_t)h1 * w1 * 256u * 4u);
+        launch_deconv2x2_up(buf_a_.ptr, Hz, Wz, 256u, hs_u0_, buf_b_.ptr);
+        launch_pconv_rb(buf_b_, h1, w1, hs_rb0_);
+        launch_pconv_rb(buf_b_, h1, w1, hs_rb1_);
+        launch_pconv_rb(buf_b_, h1, w1, hs_rb2_);
+
+        uint32_t h2 = h1 * 2u, w2 = w1 * 2u;
+        ensure_buf(common_g_, (size_t)h2 * w2 * 640u * 4u);
+        launch_deconv2x2_up(buf_b_.ptr, h1, w1, 640u, hs_u1_, common_g_.ptr);
+        launch_pconv_rb(common_g_, h2, w2, hs_rb3_);
+    }
+
+    void gpu_g_s_to_u8(CuBuf& y_hat_buf, uint32_t Hy, uint32_t Wy,
+                       uint32_t orig_w, uint32_t orig_h, bool output_bgra, uint8_t* out_rgba) {
+        uint32_t h3 = Hy * 2u, w3 = Wy * 2u;
+        ensure_buf(buf_b_, (size_t)h3 * w3 * 384u * 2u);
+        launch_deconv2x2_up_f16(y_hat_buf.ptr, Hy, Wy, 384u, gs_u0_, buf_b_.ptr, false); // FP32 in -> FP16 out
+        for (const auto& rb : gs_rbm_) launch_pconv_rb_f16(buf_b_, h3, w3, rb);
+
+        uint32_t h2 = h3 * 2u, w2 = w3 * 2u;
+        ensure_buf(buf_a_, (size_t)h2 * w2 * 192u * 2u);
+        launch_deconv2x2_up_f16(buf_b_.ptr, h3, w3, 192u, gs_u1_, buf_a_.ptr, true);
+        launch_pconv_rb_f16(buf_a_, h2, w2, gs_rb0_);
+        launch_pconv_rb_f16(buf_a_, h2, w2, gs_rb1_);
+
+        uint32_t h1 = h2 * 2u, w1 = w2 * 2u;
+        ensure_buf(buf_b_, (size_t)h1 * w1 * 96u * 2u);
+        launch_deconv2x2_up_f16(buf_a_.ptr, h2, w2, 96u, gs_u2_, buf_b_.ptr, true);
+        launch_pconv_rb_f16(buf_b_, h1, w1, gs_rb2_);
+        launch_pconv_rb_f16(buf_b_, h1, w1, gs_rb3_);
+
+        uint32_t Hp = h1 * 2u, Wp = w1 * 2u;
+        uint32_t pad_l = (Wp - orig_w) / 2u, pad_t = (Hp - orig_h) / 2u;
+        uint32_t bgra_u = output_bgra ? 1u : 0u;
+        size_t out_bytes = (size_t)orig_w * orig_h * 4u;
+        ensure_buf(rgba_out_, out_bytes);
+        ensure_pinned(pin_rgba_, out_bytes);
+
+        void* args[] = { &buf_b_.ptr, &gs_cl_w_, &gs_cl_b_, &rgba_out_.ptr,
+                         &h1, &w1, &orig_w, &orig_h, &pad_l, &pad_t, &bgra_u };
+        cu_.cuLaunchKernel(fn_deconv4_u8_f16_, (Wp + 15u) / 16u, (Hp + 7u) / 8u, 1, 128, 1, 1, 0, stream_main_, args, nullptr);
+        cu_.cuMemcpyDtoHAsync(pin_rgba_.ptr, rgba_out_.ptr, out_bytes, stream_main_);
+        cu_.cuStreamSynchronize(stream_main_);
+        std::memcpy(out_rgba, pin_rgba_.ptr, out_bytes);
+    }
+
+    // ---- Top-Level ZERO-STALL CUDA Encode ----
+    bool encode(const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t stride,
+                EncodedStreams& out, std::string& err) override {
+        cu_.cuCtxSetCurrent(ctx_);
+        StageProfiler prof("CUDA-TC-ENCODE");
+
+        const uint32_t p = 256u;
+        uint32_t Hp = (h + p - 1u) / p * p;
+        uint32_t Wp = (w + p - 1u) / p * p;
+        uint32_t Hy = Hp / 16u, Wy = Wp / 16u;
+        uint32_t H2 = Hy / 2u,  W2 = Wy / 2u;
+        uint32_t H4 = Hy / 4u,  W4 = Wy / 4u;
+        uint32_t Hz = H4,       Wz = W4;
+
+        // Pre-allocate scratch arenas once so ensure_buf NEVER triggers WDDM cuMemFree syncs mid-frame!
+        ensure_buf(buf_a_,  (size_t)Hp * Wp / 4u * 96u * 4u);
+        ensure_buf(buf_b_,  (size_t)Hp * Wp / 4u * 96u * 4u);
+        ensure_buf(tmp_n1_, (size_t)Hp * Wp / 4u * 24u * 4u);
+        ensure_buf(tmp2_,   (size_t)65536u * 1920u * 4u);
+        ensure_buf(q_i8_,   (size_t)65536u * 960u);
+        ensure_buf(q_sc_,   (size_t)65536u * 4u);
+        ensure_buf(q_mn_,   (size_t)65536u * 4u);
+
+        // 1. g_a & h_a on GPU (raw uint8 RGB upload -> zero CPU padding!)
+        gpu_g_a(rgb, w, h, stride, Hp, Wp);
+        if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("g_a"); }
+
+        size_t z_elems = (size_t)Hz * Wz * 256u;
+        ensure_pinned(pin_z_, z_elems * sizeof(float));
+        float* z_ptr = static_cast<float*>(pin_z_.ptr);
+        gpu_h_a(Hy, Wy, z_ptr);
+        prof.mark("h_a+rb");
+
+        // 2. rANS encode z (tiny, ~0.3 ms; persistent zero-alloc encoder!)
+        enc_z_.clear();
+        enc_z_.reserve(z_elems);
+        for (uint32_t m = 0; m < Hz * Wz; ++m) {
+            for (int32_t c = 0; c < 256; ++c) {
+                int32_t q = round_even_i32(z_ptr[(size_t)m * 256u + c] - m_.means_hyper[c]);
+                enc_z_.encode_symbol(q, c, m_.cdf_z);
+                z_ptr[(size_t)m * 256u + c] = (float)q + m_.means_hyper[c];
+            }
+        }
+        out.z_stream = enc_z_.flush(m_.cdf_z);
+        out.shape_h = Hz; out.shape_w = Wz; out.pad_h = Hp; out.pad_w = Wp;
+        prof.mark("z_rans");
+
+        // 3. h_s(z_hat) on GPU (keeps common_g_ on GPU — zero full-tensor readback!)
+        gpu_h_s(z_ptr, Hz, Wz);
+        if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("h_s"); }
+
+        // 4. Allocate GPU HPCM working buffers + flat pinned (yq, sidx) stream for ALL 11 coding passes!
+        size_t total_syms = (size_t)Hy * Wy * 320u;
+        ensure_buf(y_s2_g_,     (size_t)H2 * W2 * 320u * 4u);
+        ensure_buf(y_s1_g_,     (size_t)H4 * W4 * 320u * 4u);
+        ensure_buf(ctx_next_g_, (size_t)Hy * Wy * 640u * 4u);
+        ensure_buf(ctx_out_g_,  (size_t)Hy * Wy * 640u * 4u);
+        ensure_buf(ctx_new_g_,  (size_t)Hy * Wy * 640u * 4u);
+        ensure_buf(yhat_s1_g_,  (size_t)H4 * W4 * 320u * 4u);
+        ensure_buf(yhat_s2_g_,  (size_t)H2 * W2 * 320u * 4u);
+        ensure_buf(yhat_g_,     (size_t)Hy * Wy * 320u * 4u);
+        ensure_buf(buf_a_,      (size_t)Hy * Wy * 960u * 4u); // adp960
+        ensure_buf(enc_yq_g_,   total_syms * sizeof(int16_t));
+        ensure_buf(enc_sidx_g_, total_syms * sizeof(uint8_t));
+        ensure_pinned(pin_yq_,   total_syms * sizeof(int16_t));
+        ensure_pinned(pin_sidx_, total_syms * sizeof(uint8_t));
+
+        // Extract Y_s1, Y_s2 & CtxS1 directly on GPU!
+        {
+            uint32_t t1 = H4 * W4 * 160u;
+            void* a1[] = { &common_g_.ptr, &ctx_next_g_.ptr, &Hy, &Wy };
+            cu_.cuLaunchKernel(fn_extract_s1_, (t1 + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, a1, nullptr);
+            uint32_t t2 = H2 * W2 * 80u;
+            void* a2[] = { &y_gpu_.ptr, &y_s2_g_.ptr, &y_s1_g_.ptr, &Hy, &Wy };
+            cu_.cuLaunchKernel(fn_extract_y_, (t2 + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, a2, nullptr);
+            cu_.cuMemsetD8Async(yhat_s1_g_.ptr, 0, (size_t)H4 * W4 * 320u * 4u, stream_main_);
+        }
+
+        // Helper: launch k_encode_step into contiguous slice [off .. off + count) and async copy to pinned!
+        size_t step_off[11], step_cnt[11];
+        size_t cur_off = 0;
+        int pass_idx = 0;
+        auto emit_enc_step = [&](CUdeviceptr ctx_ptr, CUdeviceptr y_cur, CUdeviceptr yh_cur,
+                                 uint32_t H, uint32_t W, uint32_t mode, uint32_t step) {
+            uint32_t activeC = (mode == 0u) ? 160u : ((mode == 1u) ? 80u : 40u);
+            uint32_t cnt = H * W * activeC;
+            CUdeviceptr dst_yq = enc_yq_g_.ptr + cur_off * sizeof(int16_t);
+            CUdeviceptr dst_si = enc_sidx_g_.ptr + cur_off * sizeof(uint8_t);
+            void* args[] = { &ctx_ptr, &y_cur, &yh_cur, &scale_tbl_, &dst_yq, &dst_si, &H, &W, &mode, &step };
+            cu_.cuLaunchKernel(fn_enc_step_, (cnt + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+            step_off[pass_idx] = cur_off;
+            step_cnt[pass_idx] = cnt;
+            // Record event & async D2H copy on stream_xfer_ so CPU can rANS-encode concurrently with GPU!
+            cu_.cuEventRecord(ev_sidx_ready_, stream_main_);
+            cu_.cuStreamWaitEvent(stream_xfer_, ev_sidx_ready_, 0);
+            cu_.cuMemcpyDtoHAsync(static_cast<int16_t*>(pin_yq_.ptr) + cur_off, dst_yq, cnt * sizeof(int16_t), stream_xfer_);
+            cu_.cuMemcpyDtoHAsync(static_cast<uint8_t*>(pin_sidx_.ptr) + cur_off, dst_si, cnt * sizeof(uint8_t), stream_xfer_);
+            cu_.cuEventRecord(ev_enc_[pass_idx], stream_xfer_);
+            cur_off += cnt;
+            ++pass_idx;
+        };
+
+        // --- QUEUE ALL 11 HPCM ENCODE PASSES BACK-TO-BACK ON GPU (ZERO GPU STALLS!) ---
+        // Scale 1: step 0 & step 1
+        emit_enc_step(ctx_next_g_.ptr, y_s1_g_.ptr, yhat_s1_g_.ptr, H4, W4, 0u, 0u);
+        launch_adaptor(ctx_next_g_, yhat_s1_g_, H4 * W4, adp_s1_[0], buf_a_);
+        launch_spatial_prior(buf_a_, H4, W4, sp12_b1_, sp12_b2_, sp12_out_, adapt_[0], ctx_out_g_);
+        launch_cross_attn(ctx_out_g_, ctx_next_g_, H4, W4, attn_s1_, ctx_new_g_);
+        emit_enc_step(ctx_out_g_.ptr, y_s1_g_.ptr, yhat_s1_g_.ptr, H4, W4, 0u, 1u);
+        if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s1_gpu"); }
+
+        // Transition s1 -> s2 (100% GPU!)
+        {
+            uint32_t t = H2 * W2 * 80u;
+            void* a[] = { &ctx_new_g_.ptr, &yhat_s1_g_.ptr, &common_g_.ptr, &ctx_out_g_.ptr, &yhat_s2_g_.ptr, &Hy, &Wy };
+            cu_.cuLaunchKernel(fn_trans_12_, (t + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, a, nullptr);
+            launch_qlinear(ctx_out_g_.ptr, H2 * W2, ctx0_, ctx_next_g_.ptr);
+        }
+
+        // Scale 2: steps 0..2
+        for (uint32_t step = 0; step < 3u; ++step) {
+            launch_adaptor(ctx_next_g_, yhat_s2_g_, H2 * W2, adp_s2_[step], buf_a_);
+            launch_spatial_prior(buf_a_, H2, W2, sp12_b1_, sp12_b2_, sp12_out_, adapt_[step + 1], ctx_out_g_);
+            launch_cross_attn(ctx_out_g_, ctx_next_g_, H2, W2, attn_s2_, ctx_new_g_);
+            std::swap(ctx_next_g_, ctx_new_g_);
+            emit_enc_step(ctx_out_g_.ptr, y_s2_g_.ptr, yhat_s2_g_.ptr, H2, W2, 1u, step);
+        }
+        if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s2_gpu+trans"); }
+
+        // Transition s2 -> s3 (100% GPU!)
+        {
+            uint32_t t = Hy * Wy * 80u;
+            void* a[] = { &ctx_next_g_.ptr, &yhat_s2_g_.ptr, &common_g_.ptr, &ctx_out_g_.ptr, &yhat_g_.ptr, &Hy, &Wy };
+            cu_.cuLaunchKernel(fn_trans_23_, (t + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, a, nullptr);
+            launch_qlinear(ctx_out_g_.ptr, Hy * Wy, ctx1_, ctx_next_g_.ptr);
+        }
+        if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s2->s3_gpu"); }
+
+        // Scale 3: steps 0..5 (GPU runs continuously while CPU simultaneously starts rANS encoding below!)
+        for (uint32_t step = 0; step < 6u; ++step) {
+            launch_adaptor(ctx_next_g_, yhat_g_, Hy * Wy, adp_s3_[step], buf_a_);
+            launch_spatial_prior(buf_a_, Hy, Wy, sp3_b1_, sp3_b2_, sp3_out_, adapt_[step + 4], ctx_out_g_);
+            if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s3_sp_gpu"); }
+            if (step < 5u) {
+                launch_cross_attn(ctx_out_g_, ctx_next_g_, Hy, Wy, attn_s3_, ctx_new_g_);
+                std::swap(ctx_next_g_, ctx_new_g_);
+                if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s3_attn_gpu"); }
+            }
+            emit_enc_step(ctx_out_g_.ptr, y_gpu_.ptr, yhat_g_.ptr, Hy, Wy, 2u, step);
+        }
+
+        // Now CPU encodes each pass as soon as its async DMA event completes (overlapped with GPU!)
+        enc_y_.clear();
+        enc_y_.reserve(total_syms);
+        const int16_t* h_yq   = static_cast<const int16_t*>(pin_yq_.ptr);
+        const uint8_t* h_sidx = static_cast<const uint8_t*>(pin_sidx_.ptr);
+        for (int p_i = 0; p_i < 11; ++p_i) {
+            cu_.cuEventSynchronize(ev_enc_[p_i]);
+            const int16_t* yq_p = h_yq + step_off[p_i];
+            const uint8_t* si_p = h_sidx + step_off[p_i];
+            size_t cnt = step_cnt[p_i];
+            for (size_t i = 0; i < cnt; ++i) {
+                enc_y_.encode_symbol((int32_t)yq_p[i], (int32_t)si_p[i], m_.cdf_y);
+            }
+        }
+        prof.mark("y_rans_overlap");
+        out.y_stream = enc_y_.flush(m_.cdf_y);
+        prof.mark("y_rans_flush");
+        prof.dump();
+        return true;
+    }
+
+    // ---- Top-Level OVERLAPPED CUDA Decode ----
+    bool decode(const uint8_t* z_data, size_t z_len,
+                const uint8_t* y_data, size_t y_len,
+                uint32_t orig_w, uint32_t orig_h,
+                uint32_t shape_w, uint32_t shape_h,
+                bool output_bgra,
+                std::vector<uint8_t>& out_rgba, std::string& err) override {
+        cu_.cuCtxSetCurrent(ctx_);
+        StageProfiler prof("CUDA-TC-DECODE");
+
+        uint32_t Hz = shape_h, Wz = shape_w;
+        uint32_t Hy = Hz * 4u, Wy = Wz * 4u;
+        uint32_t H2 = Hy / 2u, W2 = Wy / 2u;
+        uint32_t H4 = Hz,      W4 = Wz;
+
+        // Pre-allocate scratch arenas once (zero WDDM cuMemFree syncs mid-frame!)
+        uint32_t Hp = Hy * 16u, Wp = Wy * 16u;
+        ensure_buf(buf_a_,  (size_t)Hp * Wp / 4u * 96u * 4u);
+        ensure_buf(buf_b_,  (size_t)Hp * Wp / 4u * 96u * 4u);
+        ensure_buf(tmp_n1_, (size_t)Hp * Wp / 4u * 24u * 4u);
+        ensure_buf(tmp2_,   (size_t)65536u * 1920u * 4u);
+        ensure_buf(q_i8_,   (size_t)65536u * 960u);
+        ensure_buf(q_sc_,   (size_t)65536u * 4u);
+        ensure_buf(q_mn_,   (size_t)65536u * 4u);
+
+        // 1. rANS decode z -> pinned host buffer
+        size_t z_elems = (size_t)Hz * Wz * 256u;
+        ensure_pinned(pin_z_, z_elems * sizeof(float));
+        float* z_ptr = static_cast<float*>(pin_z_.ptr);
+        FastRansDecoder dec_z;
+        dec_z.set_stream(z_data, z_len);
+        for (uint32_t m = 0; m < Hz * Wz; ++m) {
+            for (int32_t c = 0; c < 256; ++c) {
+                int32_t q = dec_z.decode_symbol(c, m_.cdf_z);
+                z_ptr[(size_t)m * 256u + c] = (float)q + m_.means_hyper[c];
+            }
+        }
+        prof.mark("z_rans");
+
+        // 2. h_s(z_hat) + extract CtxS1 on GPU
+        gpu_h_s(z_ptr, Hz, Wz);
+        if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("h_s"); }
+
+        size_t max_step_syms = (size_t)Hy * Wy * 40u; // s3 step = 1/8 of full y; s1/s2 are <= this!
+        ensure_buf(ctx_next_g_, (size_t)Hy * Wy * 640u * 4u);
+        ensure_buf(ctx_out_g_,  (size_t)Hy * Wy * 640u * 4u);
+        ensure_buf(ctx_new_g_,  (size_t)Hy * Wy * 640u * 4u);
+        ensure_buf(yhat_s1_g_,  (size_t)H4 * W4 * 320u * 4u);
+        ensure_buf(yhat_s2_g_,  (size_t)H2 * W2 * 320u * 4u);
+        ensure_buf(yhat_g_,     (size_t)Hy * Wy * 320u * 4u);
+        ensure_buf(buf_a_,      (size_t)Hy * Wy * 960u * 4u);
+        ensure_buf(dec_sidx_g_, max_step_syms * sizeof(uint8_t));
+        ensure_buf(dec_yq_g_,   max_step_syms * sizeof(int16_t));
+        ensure_pinned(pin_sidx_, max_step_syms * sizeof(uint8_t));
+        ensure_pinned(pin_yq_,   max_step_syms * sizeof(int16_t));
+
+        uint8_t* h_sidx = static_cast<uint8_t*>(pin_sidx_.ptr);
+        int16_t* h_yq   = static_cast<int16_t*>(pin_yq_.ptr);
+
+        FastRansDecoder dec_y;
+        dec_y.set_stream(y_data, y_len);
+
+        // Helper: async gather uint8 sidx on main stream -> D2H on xfer stream!
+        auto kickoff_sidx_readback = [&](CUdeviceptr ctx_ptr, uint32_t H, uint32_t W, uint32_t mode, uint32_t step) -> size_t {
+            uint32_t activeC = (mode == 0u) ? 160u : ((mode == 1u) ? 80u : 40u);
+            uint32_t cnt = H * W * activeC;
+            void* args[] = { &ctx_ptr, &scale_tbl_, &dec_sidx_g_.ptr, &H, &W, &mode, &step };
+            cu_.cuLaunchKernel(fn_gather_sidx_, (cnt + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+            cu_.cuEventRecord(ev_sidx_ready_, stream_main_);
+            cu_.cuStreamWaitEvent(stream_xfer_, ev_sidx_ready_, 0);
+            cu_.cuMemcpyDtoHAsync(h_sidx, dec_sidx_g_.ptr, cnt * sizeof(uint8_t), stream_xfer_);
+            cu_.cuEventRecord(ev_sidx_copied_, stream_xfer_);
+            return cnt;
+        };
+
+        auto finish_rans_and_scatter = [&](size_t cnt, CUdeviceptr ctx_ptr, CUdeviceptr yh_ptr,
+                                           uint32_t H, uint32_t W, uint32_t mode, uint32_t step) {
+            cu_.cuEventSynchronize(ev_sidx_copied_);
+            for (size_t i = 0; i < cnt; ++i) {
+                h_yq[i] = (int16_t)dec_y.decode_symbol((int32_t)h_sidx[i], m_.cdf_y);
+            }
+            cu_.cuMemcpyHtoDAsync(dec_yq_g_.ptr, h_yq, cnt * sizeof(int16_t), stream_xfer_);
+            cu_.cuEventRecord(ev_yq_copied_, stream_xfer_);
+            cu_.cuStreamWaitEvent(stream_main_, ev_yq_copied_, 0);
+            void* args[] = { &dec_yq_g_.ptr, &ctx_ptr, &yh_ptr, &H, &W, &mode, &step };
+            cu_.cuLaunchKernel(fn_scatter_yq_, ((uint32_t)cnt + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
+        };
+
+        // --- Scale 1 (step 0 & step 1) ---
+        {
+            uint32_t t1 = H4 * W4 * 160u;
+            void* a1[] = { &common_g_.ptr, &ctx_next_g_.ptr, &Hy, &Wy };
+            cu_.cuLaunchKernel(fn_extract_s1_, (t1 + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, a1, nullptr);
+            cu_.cuMemsetD8Async(yhat_s1_g_.ptr, 0, (size_t)H4 * W4 * 320u * 4u, stream_main_);
+        }
+        size_t cnt0 = kickoff_sidx_readback(ctx_next_g_.ptr, H4, W4, 0u, 0u);
+        finish_rans_and_scatter(cnt0, ctx_next_g_.ptr, yhat_s1_g_.ptr, H4, W4, 0u, 0u);
+
+        launch_adaptor(ctx_next_g_, yhat_s1_g_, H4 * W4, adp_s1_[0], buf_a_);
+        launch_spatial_prior(buf_a_, H4, W4, sp12_b1_, sp12_b2_, sp12_out_, adapt_[0], ctx_out_g_);
+        size_t cnt1 = kickoff_sidx_readback(ctx_out_g_.ptr, H4, W4, 0u, 1u);
+        // OVERLAP cross_attn_s1 on GPU with CPU rANS decode of s1 step 1!
+        launch_cross_attn(ctx_out_g_, ctx_next_g_, H4, W4, attn_s1_, ctx_new_g_);
+        finish_rans_and_scatter(cnt1, ctx_out_g_.ptr, yhat_s1_g_.ptr, H4, W4, 0u, 1u);
+
+        // --- Transition s1 -> s2 (100% GPU!) ---
+        {
+            uint32_t t = H2 * W2 * 80u;
+            void* a[] = { &ctx_new_g_.ptr, &yhat_s1_g_.ptr, &common_g_.ptr, &ctx_out_g_.ptr, &yhat_s2_g_.ptr, &Hy, &Wy };
+            cu_.cuLaunchKernel(fn_trans_12_, (t + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, a, nullptr);
+            launch_qlinear(ctx_out_g_.ptr, H2 * W2, ctx0_, ctx_next_g_.ptr);
+        }
+
+        // --- Scale 2 (3 steps, overlapping cross_attn with CPU rANS!) ---
+        for (uint32_t step = 0; step < 3u; ++step) {
+            launch_adaptor(ctx_next_g_, yhat_s2_g_, H2 * W2, adp_s2_[step], buf_a_);
+            launch_spatial_prior(buf_a_, H2, W2, sp12_b1_, sp12_b2_, sp12_out_, adapt_[step + 1], ctx_out_g_);
+            size_t cnt = kickoff_sidx_readback(ctx_out_g_.ptr, H2, W2, 1u, step);
+            launch_cross_attn(ctx_out_g_, ctx_next_g_, H2, W2, attn_s2_, ctx_new_g_);
+            std::swap(ctx_next_g_, ctx_new_g_);
+            finish_rans_and_scatter(cnt, ctx_out_g_.ptr, yhat_s2_g_.ptr, H2, W2, 1u, step);
+        }
+
+        // --- Transition s2 -> s3 (100% GPU!) ---
+        {
+            uint32_t t = Hy * Wy * 80u;
+            void* a[] = { &ctx_next_g_.ptr, &yhat_s2_g_.ptr, &common_g_.ptr, &ctx_out_g_.ptr, &yhat_g_.ptr, &Hy, &Wy };
+            cu_.cuLaunchKernel(fn_trans_23_, (t + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, a, nullptr);
+            launch_qlinear(ctx_out_g_.ptr, Hy * Wy, ctx1_, ctx_next_g_.ptr);
+        }
+        if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s1+s2+trans"); }
+
+        // --- Scale 3 (6 steps, overlapping cross_attn_s3 with CPU rANS decode!) ---
+        for (uint32_t step = 0; step < 6u; ++step) {
+            launch_adaptor(ctx_next_g_, yhat_g_, Hy * Wy, adp_s3_[step], buf_a_);
+            launch_spatial_prior(buf_a_, Hy, Wy, sp3_b1_, sp3_b2_, sp3_out_, adapt_[step + 4], ctx_out_g_);
+            if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s3_sp_gpu"); }
+
+            size_t cnt = kickoff_sidx_readback(ctx_out_g_.ptr, Hy, Wy, 2u, step);
+            if (step < 5u) {
+                // Runs on GPU SIMULTANEOUSLY while CPU decodes rANS symbols!!
+                launch_cross_attn(ctx_out_g_, ctx_next_g_, Hy, Wy, attn_s3_, ctx_new_g_);
+                std::swap(ctx_next_g_, ctx_new_g_);
+            }
+            finish_rans_and_scatter(cnt, ctx_out_g_.ptr, yhat_g_.ptr, Hy, Wy, 2u, step);
+            if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s3_attn+rans_ovl"); }
+        }
+
+        // 3. g_s + fused deconv4x4_up + crop + RGBA8/BGRA8 pack on GPU!
+        out_rgba.resize((size_t)orig_w * orig_h * 4u);
+        gpu_g_s_to_u8(yhat_g_, Hy, Wy, orig_w, orig_h, output_bgra, out_rgba.data());
+        prof.mark("g_s+u8_rb");
+        prof.dump();
+        return true;
+    }
+
+private:
+    const HpcmModel& m_;
+    CudaDriverApi cu_;
+    std::string dev_name_;
+    int cc_ = 0;
+    CUcontext ctx_ = nullptr;
+    CUmodule mod_common_ = nullptr, mod_gemm_ = nullptr;
+    CUstream stream_main_ = nullptr, stream_xfer_ = nullptr;
+    CUevent ev_sidx_ready_ = nullptr, ev_sidx_copied_ = nullptr, ev_yq_copied_ = nullptr;
+    CUevent ev_enc_[11] = {};
+
+    CUfunction fn_gemm128_ = nullptr, fn_gemm64_ = nullptr;
+    CUfunction fn_quant_warp_ = nullptr, fn_quant_block_ = nullptr;
+    CUfunction fn_im2col_q_ = nullptr, fn_merge_q_ = nullptr;
+    CUfunction fn_pack2_q_ = nullptr, fn_unpack2_ = nullptr;
+    CUfunction fn_cat960_q_ = nullptr, fn_dw960_q_ = nullptr;
+    CUfunction fn_conv4_u8_f16_ = nullptr, fn_quant_f16_w_ = nullptr, fn_quant_f16_b_ = nullptr;
+    CUfunction fn_im2col_q_f16_ = nullptr, fn_merge_q_f16_ = nullptr;
+    CUfunction fn_pack2_q_f16_ = nullptr, fn_unpack2_f16_ = nullptr, fn_deconv4_u8_f16_ = nullptr;
+    CUfunction fn_attn_ = nullptr;
+    CUfunction fn_extract_s1_ = nullptr, fn_extract_y_ = nullptr;
+    CUfunction fn_trans_12_ = nullptr, fn_trans_23_ = nullptr;
+    CUfunction fn_enc_step_ = nullptr, fn_gather_sidx_ = nullptr, fn_scatter_yq_ = nullptr;
+
+    // Weights
+    CuBuf weight_buf_;
+    CUdeviceptr ga_c0_w_ = 0, ga_c0_b_ = 0, gs_cl_w_ = 0, gs_cl_b_ = 0, scale_tbl_ = 0;
+    CUdeviceptr adapt_[10] = {};
+    CuPConvRB ga_rb0_, ga_rb1_, ga_rb2_, ga_rb3_;
+    std::vector<CuPConvRB> ga_rbm_;
+    CuQLinear ga_d1_, ga_d2_, ga_d3_;
+    CuQLinear gs_u0_, gs_u1_, gs_u2_;
+    std::vector<CuPConvRB> gs_rbm_;
+    CuPConvRB gs_rb0_, gs_rb1_, gs_rb2_, gs_rb3_;
+    CuPConvRB ha_rb0_, ha_rb1_, ha_rb2_, ha_rb3_;
+    CuQLinear ha_d1_, ha_d2_;
+    CuQLinear hs_u0_, hs_u1_;
+    CuPConvRB hs_rb0_, hs_rb1_, hs_rb2_, hs_rb3_;
+    std::vector<CuDWConvRB> sp12_b1_, sp12_b2_, sp3_b1_, sp3_b2_;
+    CuQLinear sp12_out_, sp3_out_;
+    CuQLinear adp_s1_[1], adp_s2_[3], adp_s3_[6];
+    CuCrossAttn attn_s1_, attn_s2_, attn_s3_;
+    CuQLinear ctx0_, ctx1_;
+
+    // Reusable VRAM & Pinned Host Arenas
+    CuBuf q_i8_, q_sc_, q_mn_, tmp_n1_, tmp2_, pack_buf_;
+    CuBuf buf_a_, buf_b_, rgb_in_, rgba_out_;
+    CuBuf y_gpu_, y_s2_g_, y_s1_g_, common_g_;
+    CuBuf attn_q_, attn_k_, attn_v_, attn_o_;
+    CuBuf ctx_next_g_, ctx_out_g_, ctx_new_g_, yhat_g_, yhat_s1_g_, yhat_s2_g_;
+    CuBuf enc_yq_g_, enc_sidx_g_, dec_sidx_g_, dec_yq_g_;
+    CuPinned pin_rgb_, pin_rgba_, pin_z_, pin_yq_, pin_sidx_;
+    FastRansEncoder enc_z_, enc_y_;
+};
+
+} // namespace
+
+std::unique_ptr<HpcmBackend> create_gpu_cuda_backend(const HpcmModel& model, std::string& err) {
+    auto b = std::make_unique<HpcmGpuCudaBackend>(model);
+    if (!b->init(err)) return nullptr;
+    return b;
+}
+
+} // namespace hpcm

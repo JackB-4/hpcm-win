@@ -59,6 +59,13 @@ static inline void rans_enc_sym_init(RansEncSym* s, uint32_t start, uint32_t fre
     }
 }
 
+struct CdfMeta {
+    int32_t max_value;
+    int32_t offset;
+    const int32_t* cdf;
+    const uint16_t* lut;
+};
+
 // Precomputed fast CDF table (built once at model load time, ~200 KB total)
 struct FastCdfTable {
     int32_t num_cdfs = 0;
@@ -67,10 +74,8 @@ struct FastCdfTable {
     std::vector<int32_t> lengths;     // [num_cdfs]
     std::vector<int32_t> offsets;     // [num_cdfs]
     std::vector<RansEncSym> enc_syms; // [num_cdfs * stride]
-    // 256-bucket decode acceleration table per CDF:
-    // bucket b = cum_freq >> 8 covers [b*256, b*256+255].
-    // lut_lo[cdf_idx * 256 + b] = smallest s such that cdf[s+1] > b*256
     std::vector<uint16_t> lut_lo;     // [num_cdfs * 256]
+    std::vector<CdfMeta> meta;        // [num_cdfs] single-cacheline lookup!
 
     void init(int32_t n_cdfs, int32_t max_len,
               const int32_t* raw_cdfs, const int32_t* raw_lens, const int32_t* raw_offs) {
@@ -81,6 +86,7 @@ struct FastCdfTable {
         offsets.assign(raw_offs, raw_offs + n_cdfs);
         enc_syms.resize((size_t)n_cdfs * max_len);
         lut_lo.resize((size_t)n_cdfs * 256);
+        meta.resize(n_cdfs);
 
         for (int32_t i = 0; i < n_cdfs; ++i) {
             const int32_t* cdf = &cdfs[(size_t)i * stride];
@@ -99,35 +105,35 @@ struct FastCdfTable {
                 while (s + 1 < n_syms && cdf[s + 1] <= target) ++s;
                 lut[b] = (uint16_t)s;
             }
+            meta[i] = { len - 2, offsets[i], cdf, lut };
         }
     }
 };
 
-// Fast O(1) log-spaced scale_table lookup (exact match with (scales > scale_table[:-1]).sum())
+// Fast O(1) branchless 6-step binary scale_table lookup (ZERO std::log(), 100% bit-exact with GPU!)
 struct FastScaleLookup {
-    float table[60];
-    float log_min;
-    float inv_step;
+    float table[64];
     int32_t levels;
 
     void init(const float* scale_table, int32_t n = 60) {
         levels = n;
         for (int i = 0; i < n; ++i) table[i] = scale_table[i];
-        log_min = std::log(table[0]);
-        float log_max = std::log(table[n - 1]);
-        inv_step = float(n - 1) / (log_max - log_min);
+        for (int i = n; i < 64; ++i) table[i] = 1e30f;
     }
 
     inline int32_t lookup(float s) const {
         if (s <= table[0]) return 0;
         if (s > table[levels - 2]) return levels - 1;
-        // Estimate via log, then exact check (at most 1-2 comparisons!)
-        int32_t idx = (int32_t)((std::log(s) - log_min) * inv_step);
-        if (idx < 0) idx = 0;
-        if (idx > levels - 1) idx = levels - 1;
-        while (idx > 0 && !(s > table[idx - 1])) --idx;
-        while (idx < levels - 1 && (s > table[idx])) ++idx;
-        return idx;
+        int32_t lo = 0, hi = levels - 1;
+        // 6 iterations always converge for levels <= 64
+        int32_t mid;
+        mid = (lo + hi) >> 1; if (s > table[mid]) lo = mid + 1; else hi = mid;
+        mid = (lo + hi) >> 1; if (s > table[mid]) lo = mid + 1; else hi = mid;
+        mid = (lo + hi) >> 1; if (s > table[mid]) lo = mid + 1; else hi = mid;
+        mid = (lo + hi) >> 1; if (s > table[mid]) lo = mid + 1; else hi = mid;
+        mid = (lo + hi) >> 1; if (s > table[mid]) lo = mid + 1; else hi = mid;
+        mid = (lo + hi) >> 1; if (s > table[mid]) lo = mid + 1; else hi = mid;
+        return lo;
     }
 };
 
@@ -141,45 +147,42 @@ public:
     void clear() { syms_.clear(); }
 
     inline void encode_symbol(int32_t symbol, int32_t cdf_idx, const FastCdfTable& tbl) {
-        const int32_t max_value = tbl.lengths[cdf_idx] - 2;
-        int32_t value = symbol - tbl.offsets[cdf_idx];
-        uint32_t raw_val = 0;
-        if (value < 0) {
-            raw_val = (uint32_t)(-2 * value - 1);
-            value = max_value;
-        } else if (value >= max_value) {
-            raw_val = (uint32_t)(2 * (value - max_value));
-            value = max_value;
+        const CdfMeta& m = tbl.meta[cdf_idx];
+        const int32_t max_value = m.max_value;
+        int32_t value = symbol - m.offset;
+        if ((uint32_t)value < (uint32_t)max_value) {
+            syms_.push_back({((uint32_t)cdf_idx << 16) | (uint32_t)value});
+            return;
         }
-        syms_.push_back({((uint32_t)cdf_idx << 16) | (uint32_t)value});
-
-        if (value == max_value) {
-            int32_t n_bypass = 0;
-            while ((raw_val >> (n_bypass * BYPASS_BITS)) != 0) ++n_bypass;
-            int32_t val = n_bypass;
-            while (val >= MAX_BYPASS_VAL) {
-                syms_.push_back({0x80000000u | MAX_BYPASS_VAL});
-                val -= MAX_BYPASS_VAL;
-            }
-            syms_.push_back({0x80000000u | (uint32_t)val});
-            for (int32_t j = 0; j < n_bypass; ++j) {
-                uint32_t nibble = (raw_val >> (j * BYPASS_BITS)) & MAX_BYPASS_VAL;
-                syms_.push_back({0x80000000u | nibble});
-            }
+        uint32_t raw_val = (value < 0) ? (uint32_t)(-2 * value - 1) : (uint32_t)(2 * (value - max_value));
+        syms_.push_back({((uint32_t)cdf_idx << 16) | (uint32_t)max_value});
+        int32_t n_bypass = 0;
+        while ((raw_val >> (n_bypass * BYPASS_BITS)) != 0) ++n_bypass;
+        int32_t val = n_bypass;
+        while (val >= MAX_BYPASS_VAL) {
+            syms_.push_back({0x80000000u | MAX_BYPASS_VAL});
+            val -= MAX_BYPASS_VAL;
+        }
+        syms_.push_back({0x80000000u | (uint32_t)val});
+        for (int32_t j = 0; j < n_bypass; ++j) {
+            uint32_t nibble = (raw_val >> (j * BYPASS_BITS)) & MAX_BYPASS_VAL;
+            syms_.push_back({0x80000000u | nibble});
         }
     }
 
     std::vector<uint8_t> flush(const FastCdfTable& tbl) {
         uint64_t rans = RANS64_L_VAL;
-        // Max output is at most syms_.size() + 4 uint32s (usually much less)
-        std::vector<uint32_t> out(syms_.size() + 4);
-        uint32_t* ptr = out.data() + out.size();
+        // Reuse persistent scratch buffer (zero per-frame OS VirtualAlloc / page-fault overhead!)
+        size_t need = syms_.size() + 4;
+        if (out_scratch_.size() < need) out_scratch_.resize(need);
+        uint32_t* ptr = out_scratch_.data() + out_scratch_.size();
 
-        const RansEncSym* es_base = tbl.enc_syms.data();
+        const RansEncSym* __restrict es_base = tbl.enc_syms.data();
         const int32_t stride = tbl.stride;
+        const BufferedSym* __restrict syms_data = syms_.data();
 
         for (size_t i = syms_.size(); i > 0; --i) {
-            uint32_t code = syms_[i - 1].cdf_and_sym;
+            uint32_t code = syms_data[i - 1].cdf_and_sym;
             if ((code & 0x80000000u) == 0) {
                 uint32_t cdf_idx = code >> 16;
                 uint32_t sym = code & 0xFFFFu;
@@ -206,7 +209,7 @@ public:
         ptr[0] = (uint32_t)(rans & 0xFFFFFFFFull);
         ptr[1] = (uint32_t)(rans >> 32);
 
-        size_t nwords = (size_t)((out.data() + out.size()) - ptr);
+        size_t nwords = (size_t)((out_scratch_.data() + out_scratch_.size()) - ptr);
         std::vector<uint8_t> bytes(nwords * sizeof(uint32_t));
         std::memcpy(bytes.data(), ptr, bytes.size());
         syms_.clear();
@@ -215,15 +218,16 @@ public:
 
 private:
     std::vector<BufferedSym> syms_;
+    std::vector<uint32_t> out_scratch_;
 };
 
 class FastRansDecoder {
 public:
     void set_stream(const uint8_t* data, size_t nbytes) {
-        // Ensure aligned copy for safe uint32 reads + guard words
         size_t nwords = (nbytes + 3) / 4;
-        buf_.assign(nwords + 4, 0);
+        if (buf_.size() < nwords + 4) buf_.resize(nwords + 4);
         if (nbytes > 0) std::memcpy(buf_.data(), data, nbytes);
+        std::memset(buf_.data() + nwords, 0, 4 * sizeof(uint32_t));
         ptr_ = buf_.data();
         end_ = buf_.data() + nwords;
         uint64_t x = (uint64_t)ptr_[0] | ((uint64_t)ptr_[1] << 32);
@@ -232,12 +236,11 @@ public:
     }
 
     inline int32_t decode_symbol(int32_t cdf_idx, const FastCdfTable& tbl) {
-        const int32_t* cdf = &tbl.cdfs[(size_t)cdf_idx * tbl.stride];
-        const int32_t max_value = tbl.lengths[cdf_idx] - 2;
-        const int32_t offset = tbl.offsets[cdf_idx];
+        const CdfMeta& m = tbl.meta[cdf_idx];
+        const int32_t* __restrict cdf = m.cdf;
 
         const uint32_t cum_freq = (uint32_t)(rans_ & ((1u << RANS_PRECISION) - 1));
-        uint32_t s = tbl.lut_lo[(size_t)cdf_idx * 256 + (cum_freq >> 8)];
+        uint32_t s = m.lut[cum_freq >> 8];
         while ((uint32_t)cdf[s + 1] <= cum_freq) ++s;
 
         const uint32_t start = (uint32_t)cdf[s];
@@ -250,7 +253,7 @@ public:
         rans_ = x;
 
         int32_t value = (int32_t)s;
-        if (value == max_value) {
+        if (value == m.max_value) {
             int32_t val = (int32_t)get_bits(BYPASS_BITS);
             int32_t n_bypass = val;
             while (val == MAX_BYPASS_VAL) {
@@ -264,9 +267,9 @@ public:
             }
             value = raw_val >> 1;
             if (raw_val & 1) value = -value - 1;
-            else value += max_value;
+            else value += m.max_value;
         }
-        return value + offset;
+        return value + m.offset;
     }
 
 private:
