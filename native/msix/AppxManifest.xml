@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 com rescap">
+
+  <Identity
+    Name="JackB4.HPCMImageExtension"
+    Publisher="CN=HPCMImageExtension"
+    Version="2.0.0.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>HPCM Neural Image Extension</DisplayName>
+    <PublisherDisplayName>HPCM Win</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application Id="App" EntryPoint="Windows.FullTrustApplication" Executable="hpcm.exe">
+      <uap:VisualElements
+        DisplayName="HPCM Image Codec"
+        Description="Native GPU/CPU decoder for .hpcm neural compressed images (LIC-HPCM)"
+        Square150x150Logo="Assets\MedTile.png"
+        Square44x44Logo="Assets\AppList.png"
+        BackgroundColor="transparent"
+        AppListEntry="none" />
+
+      <Extensions>
+        <!-- Modern File Type Association for .hpcm -->
+        <uap:Extension Category="windows.fileTypeAssociation">
+          <uap:FileTypeAssociation Name="hpcm_image">
+            <uap:DisplayName>HPCM Neural Compressed Image</uap:DisplayName>
+            <uap:SupportedFileTypes>
+              <uap:FileType ContentType="image/x-hpcm">.hpcm</uap:FileType>
+            </uap:SupportedFileTypes>
+          </uap:FileTypeAssociation>
+        </uap:Extension>
+
+        <!-- AppExtension advertising our WIC decoder to imaging hosts -->
+        <uap3:Extension Category="windows.appExtension">
+          <uap3:AppExtension
+            Name="com.microsoft.imaging.decoder"
+            Id="HPCMDecoder"
+            DisplayName="HPCM Image Decoder"
+            Description="Native HPCM v2 Neural Image Decoder">
+            <uap3:Properties>
+              <CLSID>{B7E21F4A-8C3D-4A91-9E5F-2D6B4C8A1F01}</CLSID>
+              <MimeTypes>image/x-hpcm</MimeTypes>
+              <FileExtensions>.hpcm</FileExtensions>
+            </uap3:Properties>
+          </uap3:AppExtension>
+        </uap3:Extension>
+
+        <!-- Packaged COM Surrogate Server for WIC decoder + Explorer Thumbnail Provider -->
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer AppId="E4B19D2C-7A3F-4E81-B52C-9D1A6E3F8C05" DisplayName="HPCM WIC Surrogate">
+              <com:Class Id="B7E21F4A-8C3D-4A91-9E5F-2D6B4C8A1F01" Path="hpcm_wic.dll" ThreadingModel="Both" />
+              <com:Class Id="C8D32E5B-9F4A-4C12-8A6E-3E7C5D9B2A03" Path="hpcm_wic.dll" ThreadingModel="Both" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

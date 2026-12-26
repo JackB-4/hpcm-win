@@ -1,18 +1,25 @@
-# Python caches
+# Native build outputs
+build/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.msix
+*.cer
+*.zip
+*.hpcm
+*.hpcmq
+native/core/shaders/_tmp_dxil/
+
+# Legacy Python caches / temp
 __pycache__/
 *.pyc
-
-# Build/temp
 .tmp/
 dist/
 installer/dist/
-
-# Virtual envs
 .venv/
 .venv_cpu/
-
-# User settings output
 .hpcm_user/
-
-# Keep tracked release artifact
-!release/
