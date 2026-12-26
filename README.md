@@ -1,133 +1,135 @@
-# HPCM Win v2.1
+# HPCM Win
 
-**Ultra-lightweight native Windows neural image codec** built on **LIC-HPCM** (*Hierarchical Progressive Context Modeling*, ICCV 2025) — engineered in **C++20, embedded NVIDIA CUDA PTX, universal Direct3D 12 HLSL SM 6.4, and 5-tier runtime-dispatched x86-64 SIMD**.
+[![Latest Release](https://img.shields.io/github/v/release/JackB-4/hpcm-win?style=flat-square&color=blue)](https://github.com/JackB-4/hpcm-win/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)](https://github.com/JackB-4/hpcm-win/releases/latest)
+[![Runtime Size](https://img.shields.io/badge/runtime-1.2%20MB-brightgreen?style=flat-square)](https://github.com/JackB-4/hpcm-win/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 
-- **Zero Python, zero PyTorch, zero CUDA Toolkit install** — the entire native runtime (engine DLL with all 8 GPU & CPU backends, Windows WIC codec, Explorer thumbnail provider, warm background service, CLI, and Win32 GUI) is **1.15 MB** (vs **461 MB CPU / 2.8 GB CUDA** in v1 — **400×–2,400× smaller**).
-- **Sub-0.5s 4K GPU decode & 18 ms 512×512 decode on NVIDIA** — dynamically loads built-in `nvcuda.dll` with compressed embedded PTX kernels (**INT8 `mma.m16n8k32` Tensor Cores + `cp.async`** on RTX 30xx/40xx/50xx, automatic **INT8 DP4a** on GTX 10xx/16xx/RTX 20xx).
-- **Universal AMD & Intel discrete + integrated GPU acceleration** — hyper-optimized **Direct3D 12 HLSL SM 6.4** compute shaders (built into Windows 10/11) with wave-size-agnostic reductions (SIMD8/16/32/64), UMA/iGPU-aware tiling, FP16 transform buffers, and overlapped GPU/CPU entropy execution — matching bare-metal CUDA DP4a throughput!
-- **Universal 5-tier x86-64 CPU acceleration** — compiles host code to baseline x64 SSE2 so it runs crash-free on every 64-bit Windows CPU since 2003, while dynamically dispatching via CPUID to **AVX-512 VNNI** (AMD Zen 4/5, Intel AVX-512), **VEX AVX-VNNI** (Intel 12th–15th Gen / Core Ultra), **AVX2** (Zen 1/2/3, Intel 4th–11th Gen), **SSSE3** (Core 2 / Sandy / Ivy Bridge / Pentium / Celeron / Atom / VMs), or **SSE2**.
-- **100% bit-exact cross-device compatibility** — encode on any GPU or CPU backend (CUDA TC, CUDA DP4a, D3D12 dGPU/iGPU, AVX-512/VNNI/AVX2/SSSE3/SSE2) and decode on any other with **0 rANS desyncs** and **0.00 dB delta**.
-- **Native Windows Photos & File Explorer integration** — includes a Windows Imaging Component (**WIC**) codec (`hpcm_wic.dll`), **MSIX Windows Image Extension**, Explorer `IThumbnailProvider`, embedded instant preview thumbnails, and a warm auto-sleeping background service (`hpcm_svc.exe`).
+**Fast, native neural image compression for Windows.**
+
+HPCM Win compresses photos into ultra-small `.hpcm` files using the [LIC-HPCM](https://github.com/lyq133/LIC-HPCM) (*ICCV 2025*) neural compression architecture, runs natively on NVIDIA, AMD, Intel GPUs (including integrated graphics), and 64-bit CPUs, and integrates directly into Windows so `.hpcm` images display thumbnails in File Explorer and open in Windows Photos, Paint, and other WIC-compatible apps.
 
 ---
 
-## One-Line Install & Over-The-Air Updates (PowerShell)
+## Install
+
+Run in **PowerShell** (Windows 10 or 11, 64-bit):
 
 ```powershell
 irm https://raw.githubusercontent.com/JackB-4/hpcm-win/main/install.ps1 | iex
 ```
 
-- **First run:** Downloads the ~1.4 MB native runtime + quantized `General-v1.hpcmq` (~87 MB, 4× smaller than FP32), adds `hpcm` to your `PATH`, registers the Windows WIC codec, Explorer thumbnails, right-click context menu, Start Menu GUI app, and MSIX Windows Image Extension, and starts the auto-sleeping warm service.
-- **Run it again anytime to update:** Running the exact same one-liner checks your installed version (`%LOCALAPPDATA%\HPCM\version.txt`) against the latest GitHub Release, gracefully hot-swaps updated binaries in-place while preserving all models & settings, or reports `Already up to date`.
-- **Built-in OTA CLI & GUI updater:** Run `hpcm update` (or `hpcm update --check`) from any terminal, or click **Check Updates** inside the HPCM GUI app.
+**What this does:**
+- Installs the ~1.2 MB native Windows runtime (`hpcm`, GUI app, Windows WIC codec, Explorer thumbnail handler, and MSIX Image Extension) to `%LOCALAPPDATA%\HPCM` — no Python, PyTorch, or CUDA Toolkit required.
+- Downloads the default quantized `General-v1.hpcmq` model (~87 MB).
+- Adds `hpcm` to your user `PATH`, registers File Explorer thumbnails & right-click actions, and adds **HPCM** to the Start Menu.
+
+**Updating:** Run the exact same PowerShell command again anytime, run `hpcm update` from any terminal, or click **Check Updates** in the HPCM app. Updates replace binaries in-place while keeping your models and settings intact.
+
+You can also download standalone binaries, the MSIX package, and quantized model files directly from the [**Releases page**](https://github.com/JackB-4/hpcm-win/releases/latest).
 
 ---
 
-## Benchmarks (HPCM_Large `General-v1` — 89.7M Params)
+## Features
 
-Steady-state warm timings measured on **RTX 3070** + **Ryzen 7 5800X (8C/16T)** against the original PyTorch FP32 reference (`LIC-HPCM`) and HPCM v2.0:
+- **Tiny footprint, zero heavy dependencies** — Complete native C++20 runtime is **1.2 MB** with no Python runtime or multi-GB GPU SDKs.
+- **Native Windows Photos & File Explorer support** — Open `.hpcm` files directly in Windows Photos, Paint, Windows Photo Viewer, and other WIC-aware apps, with instant File Explorer thumbnails (<1 ms via embedded preview thumbnails) and right-click context menu actions.
+- **Broad GPU acceleration** — Automatically uses native INT8 Tensor Core / DP4a acceleration on NVIDIA GPUs (via Windows' built-in display driver) and Direct3D 12 Shader Model 6.4 compute shaders on AMD and Intel discrete and integrated GPUs.
+- **Fast on any 64-bit CPU** — Runs on every 64-bit Windows PC and automatically picks the fastest available SIMD instruction set at runtime (`AVX-512 VNNI`, `AVX-VNNI`, `AVX2`, `SSSE3`, or `SSE2`).
+- **Cross-device compatible `.hpcm` files** — Files compressed on any GPU or CPU decode identically on any other GPU or CPU.
+- **Warm background decoder** — Automatically keeps the model ready while browsing `.hpcm` images in Explorer or Photos, then frees GPU/system memory after 5 minutes of inactivity.
+- **GUI & CLI included** — Drag-and-drop native Win32 desktop app alongside a scriptable command-line tool.
 
-### GPU & CPU Speed (Encode / Decode)
+---
 
-| Resolution | PyTorch FP32 (v1) | HPCM v2.0 (D3D12) | **HPCM v2.1 CUDA TC** *(RTX 30/40/50)* | **HPCM v2.1 CUDA DP4a** *(GTX 10/16/RTX 20)* | **HPCM v2.1 D3D12 SM6.4** *(AMD / Intel / iGPU)* | **HPCM v2.1 CPU AVX2** *(5800X 16T)* |
-|---|---|---|---|---|---|---|
-| **`512×512`** | 100.4 / 88.7 ms | 60.5 / 60.1 ms | **19.9 / 18.3 ms** | **34.8 / 32.9 ms** | **34.6 / 31.4 ms** | **318 / 300 ms** *(vs 1,239 ms v1)* |
-| **`768×512`** | 159.9 / 113.0 ms | 90.4 / 80.2 ms | **35.6 / 27.2 ms** | **55.9 / 47.4 ms** | **57.2 / 46.7 ms** | **469.5 / 453.8 ms** *(vs 1,744 ms v1)* |
-| **`1024×1024`** | 289.8 / 266.0 ms | 223.2 / 189.9 ms | **77.0 / 61.4 ms** | **129.2 / 111.8 ms** | **134.3 / 108.2 ms** | **1,277 / 1,215 ms** *(vs 4,808 ms v1)* |
-| **`1920×1080`** | 659.4 / 616.9 ms | 509.1 / 450.4 ms | **183.8 / 143.4 ms** | **302.8 / 260.5 ms** | **306.4 / 252.7 ms** | **3,275 / 3,298 ms** *(vs 5,489 ms v2.0)* |
-| **`3840×2160` (4K)** | ~2,600 / ~2,450 ms | ~1,643 / ~1,505 ms | **597.2 / 464.3 ms** | **995.4 / 857.3 ms** | **1,011 / 838.6 ms** | — |
+## Performance
 
-- **Speedup vs PyTorch FP32 (v1):** **3.6×–5.3× faster on NVIDIA GPU** (with zero CUDA Toolkit!), **1.6×–2.6× faster on D3D12 (AMD/Intel/iGPU)**, and **3.8×–4.1× faster on AVX2 CPU** (plus another **2×–3.5×** automatically on AVX-VNNI / AVX-512 VNNI CPUs!).
-- **Older non-AVX2 CPU fallback (`512×512`):** **588 / 625 ms** on SSSE3 (2006+ CPUs), **1,067 / 1,038 ms** on universal SSE2 (2003+ CPUs).
-- **Footprint:** **1.15 MB** total native runtime (`hpcm_core.dll` 875 KB + `hpcm_wic.dll` 76 KB + `hpcm_svc.exe` 62 KB + `hpcm.exe` 93 KB + `hpcm_gui.exe` 77 KB) + **87.35 MB** quantized `.hpcmq` model (3.92× smaller than 342 MiB FP32).
-- **Explorer Thumbnails:** **0.27 ms** per image via embedded preview thumbnail.
+Steady-state encode / decode times measured with the `General-v1` model (`HPCM_Large`, 89.7M parameters) on an **NVIDIA RTX 3070** and **AMD Ryzen 7 5800X (8C/16T)**:
 
-### Quality Preservation & 7-Backend Cross-Device Parity
-
-| Model (`HPCM_Large`) | FP32 Reference (PSNR / BPP) | **HPCM v2.1 Quantized (PSNR / BPP)** | Delta |
+| Resolution | NVIDIA RTX GPU *(CUDA)* | Direct3D 12 GPU *(AMD / Intel / iGPU)* | CPU *(AVX2, 16T)* |
 |---|---|---|---|
-| `General-v1` (real photos) | 34.647 dB / 0.04898 bpp | **34.618 dB / 0.04969 bpp** | **-0.029 dB, +1.4% bpp** |
-| `Cat-FINAL` (real photos) | 32.951 dB / 0.05494 bpp | **32.849 dB / 0.05493 bpp** | **-0.102 dB, -0.02% bpp** |
+| **512 × 512** | **20 ms** enc / **18 ms** dec | **35 ms** enc / **31 ms** dec | **318 ms** enc / **300 ms** dec |
+| **1024 × 1024** | **77 ms** enc / **61 ms** dec | **134 ms** enc / **108 ms** dec | **1.28 s** enc / **1.22 s** dec |
+| **1920 × 1080** | **184 ms** enc / **143 ms** dec | **306 ms** enc / **253 ms** dec | **3.28 s** enc / **3.30 s** dec |
+| **3840 × 2160 (4K)** | **597 ms** enc / **464 ms** dec | **1.01 s** enc / **839 ms** dec | — |
 
-Every `.hpcm` v2 bitstream is **100% interchangeable** across **CUDA SM80 TC ↔ CUDA SM61 DP4a ↔ D3D12 dGPU ↔ D3D12 iGPU ↔ CPU AVX-512 / AVX-VNNI / AVX2 / SSSE3 / SSE2** (`0.00 dB` decode delta, 0 rANS desyncs verified across all 28 cross-device pairs on `General-v1` and `Cat-FINAL`).
-
----
-
-## Windows Photos & File Explorer Integration
-
-HPCM v2.1 integrates natively into the Windows imaging stack so `.hpcm` behaves like JPEG/PNG/WebP:
-
-1. **Windows Imaging Component Codec (`hpcm_wic.dll`)** — Implements `IWICBitmapDecoder` & `IWICBitmapFrameDecode` registered under `CATID_WICBitmapDecoders` with magic-byte matching (`HPCMBIT2`). Works automatically in WIC-aware apps (Paint, Windows Photo Viewer, WPF/WinUI/.NET apps, IrfanView, FastStone, QuickLook).
-2. **MSIX Windows Image Extension (`HPCMImageExtension.msix`)** — Packages the COM surrogate and `com.microsoft.imaging.decoder` `AppExtension` so sandboxed **Windows 11 Photos** can discover `.hpcm` natively (registered automatically by `install.ps1` when Developer Mode is enabled).
-3. **Instant File Explorer Thumbnails (`IThumbnailProvider`)** — `.hpcm` v2 optionally embeds a tiny ~2–3 KB preview thumbnail in its 88-byte binary header (`--no-thumb` disables it for absolute minimum size). Explorer renders folders of hundreds of `.hpcm` photos in **<1 ms per thumbnail**, and falls back seamlessly to full neural decoding if no thumbnail is embedded.
-4. **Warm Background Codec Service (`hpcm_svc.exe`)** — Automatically starts on demand and communicates over a local AppContainer-accessible Named Pipe + Shared Memory section, keeping quantized weights warm in VRAM while browsing photos and automatically unloading VRAM after 5 minutes of inactivity.
-5. **Explorer Right-Click Context Menu** — Right-click any image → **Compress to .hpcm (HPCM v2)**; right-click any `.hpcm` → **Convert to PNG (HPCM)**.
+- **Image quality:** ~34.6 dB PSNR at ~0.05 bpp on natural photographs (`General-v1`), within 0.03 dB of the unquantized FP32 model.
+- **Windows WIC decode (`1920 × 1080`):** ~184 ms full decode via the warm background service; **<1 ms** for File Explorer thumbnails.
+- **Modern VNNI CPUs:** Intel 12th Gen+ (`AVX-VNNI`) and AMD Ryzen 7000/9000 (`AVX-512 VNNI`) automatically accelerate CPU mode further with native INT8 dot-product instructions.
 
 ---
 
 ## Usage
 
-### CLI (`hpcm`)
+### Desktop App & File Explorer
+
+- **HPCM App:** Open **HPCM** from the Start Menu and drag-and-drop any PNG, JPG, WebP, BMP, TIFF, or `.hpcm` file to compress, decompress, switch models, or pick a GPU/CPU backend.
+- **File Explorer:**
+  - Right-click any image → **Compress to .hpcm**
+  - Right-click any `.hpcm` file → **Convert to PNG**
+  - Double-click or preview `.hpcm` files directly in Windows Photos, Paint, or any WIC-compatible viewer.
+
+### Command Line (`hpcm`)
 
 ```powershell
-# Compress an image (auto-selects CUDA PTX -> D3D12 SM6.4 -> Multi-ISA CPU)
+# Compress an image (auto-selects the fastest GPU or CPU available)
 hpcm encode photo.png
-hpcm encode photo.jpg out.hpcm --no-thumb          # minimum file size (no preview thumb)
-hpcm encode photo.png out.hpcm --cuda              # force NVIDIA CUDA PTX
-hpcm encode photo.png out.hpcm --d3d12             # force Direct3D 12 (AMD/Intel/NVIDIA)
-hpcm encode photo.png out.hpcm --cpu               # force CPU (auto AVX-512/VNNI/AVX2/SSSE3/SSE2)
+hpcm encode photo.jpg output.hpcm --no-thumb    # smallest possible file (omit Explorer preview thumb)
 
-# Decode back to PNG (or decode & open immediately)
-hpcm decode out.hpcm
-hpcm decode out.hpcm decoded.png --open
+# Decompress back to PNG (or decode and open immediately)
+hpcm decode output.hpcm
+hpcm decode output.hpcm restored.png --open
 
-# Inspect .hpcm header instantly (without loading neural weights)
-hpcm info out.hpcm
+# Select a specific backend
+hpcm encode photo.png --cuda                    # NVIDIA GPU
+hpcm encode photo.png --d3d12                   # Direct3D 12 GPU (AMD / Intel / NVIDIA)
+hpcm encode photo.png --cpu                     # CPU (auto-detects best SIMD)
 
-# Benchmark your GPU & CPU (512x512 through 4K)
-hpcm bench --gpu
-hpcm bench --d3d12
-hpcm bench --cpu
-hpcm bench photo.png --gpu --iters 5
+# Inspect file metadata (dimensions, bitrate, model)
+hpcm info output.hpcm
 
-# Warm background service control
+# Benchmark your hardware
+hpcm bench
+hpcm bench photo.png --iters 5
+
+# Manage background decoder service & updates
 hpcm service status
-hpcm service start
-hpcm service stop
-
-# Over-the-air updates
 hpcm update --check
 hpcm update
 ```
 
-### Native GUI (`hpcm_gui.exe`)
+### Models & Custom Checkpoints
 
-Launch **HPCM** from the Start Menu (only 77 KB, native Win32, DPI-aware). Drag and drop any PNG/JPG/WebP/BMP/TIFF or `.hpcm` file onto the window to encode, decode, switch models or backends (`Auto`, `GPU Auto`, `CUDA PTX`, `D3D12`, `CPU`), or check for OTA updates.
+HPCM embeds a 64-bit model identifier inside every `.hpcm` file, so you can keep multiple `.hpcmq` models in `%LOCALAPPDATA%\HPCM\models\` and the decoder will automatically select the matching one.
 
-### Converting Your Own PyTorch Checkpoints (`.pth.tar` → `.hpcmq`)
-
-Any `HPCM_Base` or `HPCM_Large` checkpoint from [LIC-HPCM](https://github.com/lyq133/LIC-HPCM) converts cleanly to `.hpcmq`:
+Pre-quantized models (`General-v1.hpcmq` and `Cat-FINAL.hpcmq`) are available on the [Releases page](https://github.com/JackB-4/hpcm-win/releases/latest). You can also convert any PyTorch `HPCM_Base` or `HPCM_Large` checkpoint from [LIC-HPCM](https://github.com/lyq133/LIC-HPCM):
 
 ```powershell
-python tools/convert_hpcmq.py -i path\to\checkpoint.pth.tar -o "$env:LOCALAPPDATA\HPCM\models\MyModel.hpcmq" --name "MyModel"
+python tools/convert_hpcmq.py -i checkpoint.pth.tar -o "$env:LOCALAPPDATA\HPCM\models\MyModel.hpcmq" --name "MyModel"
 ```
 
-The decoder identifies models automatically via a 64-bit weight hash embedded in every `.hpcm` v2 header — drop multiple `.hpcmq` files into `%LOCALAPPDATA%\HPCM\models\` and HPCM selects the right one automatically.
+---
+
+## Hardware Support
+
+| Hardware | Backend | Notes |
+|---|---|---|
+| **NVIDIA RTX 30 / 40 / 50 series** | CUDA INT8 Tensor Cores | Uses Windows' built-in `nvcuda.dll` (no CUDA Toolkit needed) |
+| **NVIDIA GTX 10 / 16 / RTX 20 series** | CUDA INT8 DP4a | Automatic fallback via `nvcuda.dll` |
+| **AMD Radeon (RDNA / Vega dGPU & iGPU)** | Direct3D 12 SM 6.4 | Built into Windows 10/11 |
+| **Intel Arc, Iris Xe & UHD Graphics** | Direct3D 12 SM 6.4 | Built into Windows 10/11 |
+| **AMD Ryzen 7000/9000, Intel AVX-512** | CPU AVX-512 VNNI | Automatic runtime detection |
+| **Intel 12th–15th Gen / Core Ultra** | CPU AVX-VNNI | Automatic runtime detection |
+| **AMD Ryzen 1000–5000, Intel 4th–11th Gen** | CPU AVX2 | Automatic runtime detection |
+| **Older 64-bit x86 CPUs / VMs** | CPU SSSE3 / SSE2 | Runs on any 64-bit Windows CPU |
+
+**Requirements:** Windows 10 (1903+) or Windows 11 (64-bit). For sandboxed Windows 11 Photos MSIX registration, Windows Developer Mode is recommended (classic WIC apps and File Explorer thumbnails work regardless).
 
 ---
 
-## How the Optimization Works
+## Building from Source
 
-1. **Zero-Bloat NVIDIA INT8 Tensor Core PTX (`nvcuda.dll`):** Precompiled PTX kernels (~319 KB XPRESS_HUFF-compressed inside `hpcm_core.dll`, decompressed via Windows' built-in `ntdll.dll`) run **3-stage `cp.async` + XOR-swizzled SMEM + `ldmatrix.x4` + `mma.sync.aligned.m16n8k32` INT8 Tensor Cores** (~95–107 TOPS on RTX 3070) on SM 8.0+ GPUs and **DP4a** on SM 6.1+ GPUs — zero CUDA Toolkit install required.
-2. **Hyper-Optimized Universal Direct3D 12 SM 6.4 (AMD / Intel dGPU & iGPU):** 21 embedded DXIL compute shaders using 128-bit `ByteAddressBuffer` loads/stores, register-prefetched 128×128 & low-LDS 64×64 INT8 `dot4add_i8packed` GEMM, wave-size-agnostic `WaveActiveMin/Max` (SIMD8/16/32/64), 8-pixel sliding-window `DWConv3x3(960)`, fused FP16 (IEEE RNE) transforms in `g_a`/`g_s`, 100% GPU HPCM scale transitions, and dual-allocator overlapped GPU `cross_attn` + CPU rANS execution.
-3. **5-Tier Zero-Spill Multi-ISA CPU Engine:** Zero-saturation `W7 × A8` integer quantization (`255 × 64 × 2 = 32,640 < 32,767`) runs across **AVX-512 VNNI** (`4×4` 512-bit `vpdpbusd`), **VEX AVX-VNNI** (`3×4` 256-bit `vpdpbusd`), **AVX2** (`2×4` zero-spill `vpmaddubsw`, **1.85+ TOPS** on Ryzen 7 5800X), **SSSE3** (`pmaddubsw`), and universal **SSE2** — paired with L2-cache-resident single-barrier strip fusion (`DWConvRB`, `PConvRB`, `Conv2x2`, `Deconv2x2`), 8-wide AVX2 bit-exact `CrossAttentionCell`, and hybrid spin-park threading.
-4. **Zero-Division Cross-Device Determinism & Branchless O(1) rANS:** Eliminates float division across the entire entropy network via a 16-bucket mantissa/exponent scale LUT (`det_quant_scales`), Newton-Raphson `det_rcpf`, Cody-Waite polynomial `det_expf`, and non-contracted IEEE epilogues, paired with branchless binary-search scale lookup and 256-bucket O(1) LUT rANS.
-
----
-
-## Build From Source
-
-Requires **Visual Studio 2022 C++ Build Tools** and **Windows 10/11 SDK** (includes `dxc.exe`, `makeappx.exe`, `signtool.exe`) — **no CUDA Toolkit or Python required** (PTX kernels are precompiled in `native/core/cuda/hpcm_kernels_ptx.h`):
+Requires **Visual Studio 2022 C++ Build Tools** and the **Windows 10/11 SDK** (`dxc.exe`, `makeappx.exe`, `signtool.exe`). No Python or CUDA Toolkit is needed to build the native binaries:
 
 ```powershell
 git clone https://github.com/JackB-4/hpcm-win.git
@@ -142,14 +144,14 @@ cd hpcm-win
 irm https://raw.githubusercontent.com/JackB-4/hpcm-win/main/uninstall.ps1 | iex
 ```
 
-*(Pass `-RemoveModels` if you also want to delete downloaded `.hpcmq` models.)*
+Add `-RemoveModels` if you also want to delete downloaded `.hpcmq` model files.
 
 ---
 
 ## Attribution & License
 
 Built on the **LIC-HPCM** neural image compression architecture:
-- Repository: https://github.com/lyq133/LIC-HPCM
 - Paper: *Learned Image Compression with Hierarchical Progressive Context Modeling* (ICCV 2025) — Yuqi Li, Haotian Zhang, Li Li, Dong Liu ([arXiv:2507.19125](https://arxiv.org/abs/2507.19125))
+- Reference implementation: [lyq133/LIC-HPCM](https://github.com/lyq133/LIC-HPCM)
 
-Legacy v1 Python/PyTorch reference code is archived under `legacy-v1/`. Retained under the upstream [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE).
