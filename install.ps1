@@ -96,7 +96,9 @@ if ($needBinaryInstall) {
             Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
         }
         $extractDir = Join-Path $tmpDir "pkg"
-        Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+        if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
 
         # Safe hot-swap of binaries (if Explorer holds hpcm_wic.dll open, rename to .old first!)
         foreach ($item in Get-ChildItem -Path $extractDir -File) {
