@@ -169,6 +169,7 @@ private:
         }
 
         std::string fallback;
+        int best_rank = -1;
         for (const auto& d : dirs) {
             std::error_code ec;
             if (d.empty() || !fs::exists(d, ec)) continue;
@@ -186,7 +187,15 @@ private:
                 if (rd == sizeof(hdr) && std::memcmp(hdr.magic, hpcm::HPCMQ_MAGIC, 8) == 0) {
                     std::string u8 = hpcm::wide_to_utf8(ent.path().wstring());
                     if (hash != 0 && hdr.model_hash == hash) return u8;
-                    if (fallback.empty()) fallback = u8;
+                    std::wstring stem = ent.path().stem().wstring();
+                    for (auto& c : stem) c = (wchar_t)towlower(c);
+                    int rank = 1;
+                    if (stem.find(L"hpcm-v2") != std::wstring::npos) rank = 3;
+                    else if (stem.find(L"general") != std::wstring::npos) rank = 2;
+                    if (rank > best_rank) {
+                        best_rank = rank;
+                        fallback = u8;
+                    }
                 }
             }
         }
@@ -670,7 +679,7 @@ HRESULT register_codec(HKEY root) {
 
     set_reg_sz(root, kDec.c_str(), L"Author", L"HPCM Win");
     set_reg_sz(root, kDec.c_str(), L"FriendlyName", L"HPCM Neural Image Decoder");
-    set_reg_sz(root, kDec.c_str(), L"Version", L"2.0.0.0");
+    set_reg_sz(root, kDec.c_str(), L"Version", L"2.2.0.0");
     set_reg_sz(root, kDec.c_str(), L"SpecVersion", L"1.0.0.0");
     set_reg_sz(root, kDec.c_str(), L"Vendor", vendorGuid);
     set_reg_sz(root, kDec.c_str(), L"ContainerFormat", fmtGuid);

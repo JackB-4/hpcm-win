@@ -50,6 +50,7 @@ struct ModelCatalog {
     void scan() {
         by_hash.clear();
         default_path.clear();
+        int best_rank = -1;
         for (const auto& dir : search_dirs) {
             std::error_code ec;
             if (dir.empty() || !fs::exists(dir, ec)) continue;
@@ -68,7 +69,13 @@ struct ModelCatalog {
                 if (rd == sizeof(hdr) && std::memcmp(hdr.magic, hpcm::HPCMQ_MAGIC, 8) == 0) {
                     std::string u8 = hpcm::wide_to_utf8(ent.path().wstring());
                     by_hash[hdr.model_hash] = u8;
-                    if (default_path.empty() || ent.path().stem().wstring().find(L"General") != std::wstring::npos) {
+                    std::wstring stem = ent.path().stem().wstring();
+                    for (auto& ch : stem) ch = (wchar_t)towlower(ch);
+                    int rank = 1;
+                    if (stem.find(L"hpcm-v2") != std::wstring::npos) rank = 3;
+                    else if (stem.find(L"general") != std::wstring::npos) rank = 2;
+                    if (rank > best_rank) {
+                        best_rank = rank;
                         default_path = u8;
                     }
                 }

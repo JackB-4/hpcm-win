@@ -28,7 +28,7 @@
 
 namespace fs = std::filesystem;
 
-static constexpr const char* HPCM_VERSION = "2.1.0";
+static constexpr const char* HPCM_VERSION = "2.2.0";
 static constexpr const char* GITHUB_OWNER = "JackB-4";
 static constexpr const char* GITHUB_REPO  = "hpcm-win";
 
@@ -59,6 +59,7 @@ std::string find_default_model(uint64_t required_hash = 0) {
         fs::current_path(),
     };
     std::string fallback;
+    int best_rank = -1;
     for (const auto& d : dirs) {
         std::error_code ec;
         if (d.empty() || !fs::exists(d, ec)) continue;
@@ -75,7 +76,13 @@ std::string find_default_model(uint64_t required_hash = 0) {
             if (rd == sizeof(hdr) && std::memcmp(hdr.magic, hpcm::HPCMQ_MAGIC, 8) == 0) {
                 std::string u8 = hpcm::wide_to_utf8(ent.path().wstring());
                 if (required_hash != 0 && hdr.model_hash == required_hash) return u8;
-                if (fallback.empty() || ent.path().stem().wstring().find(L"General") != std::wstring::npos) {
+                std::wstring stem = ent.path().stem().wstring();
+                for (auto& c : stem) c = (wchar_t)towlower(c);
+                int rank = 1;
+                if (stem.find(L"hpcm-v2") != std::wstring::npos) rank = 3;
+                else if (stem.find(L"general") != std::wstring::npos) rank = 2;
+                if (rank > best_rank) {
+                    best_rank = rank;
                     fallback = u8;
                 }
             }
@@ -179,6 +186,79 @@ int cmd_update(bool check_only, bool force) {
     return rc;
 }
 
+int cmd_uninstall(bool keep_models, bool yes) {
+    std::wstring app_root = get_local_appdata_hpcm();
+    if (!yes) {
+        printf("This will uninstall HPCM Win (runtime, Windows Photos/WIC codec, Explorer menus, PATH");
+        if (!keep_models) printf(", and downloaded models");
+        printf(").\n");
+        if (keep_models) printf("Downloaded .hpcmq models in %%LOCALAPPDATA%%\\HPCM\\models will be preserved.\n");
+        printf("Continue? [y/N]: ");
+        fflush(stdout);
+        char ans[32] = {};
+        if (!fgets(ans, sizeof(ans), stdin) || (ans[0] != 'y' && ans[0] != 'Y')) {
+            printf("Uninstall cancelled.\n");
+            return 0;
+        }
+    }
+
+    // Stop warm service first
+    hpcm_ipc::IpcRespHeader r = {};
+    send_service_cmd(hpcm_ipc::CMD_STOP, r);
+    Sleep(200);
+
+    // Copy local uninstall.ps1 to %TEMP% so %LOCALAPPDATA%\HPCM can be deleted completely
+    std::vector<fs::path> cands = {
+        fs::path(app_root) / L"uninstall.ps1",
+        fs::path(get_exe_dir()) / L"uninstall.ps1",
+        fs::path(get_exe_dir()).parent_path() / L"uninstall.ps1",
+    };
+    fs::path src_script;
+    for (const auto& c : cands) {
+        std::error_code ec;
+        if (!c.empty() && fs::exists(c, ec)) { src_script = c; break; }
+    }
+
+    DWORD pid = GetCurrentProcessId();
+    fs::path tmp_dir = fs::temp_directory_path();
+    fs::path tmp_ps1 = tmp_dir / (L"hpcm_uninstall_" + std::to_wstring(pid) + L".ps1");
+    bool have_local = false;
+    if (!src_script.empty()) {
+        std::error_code ec;
+        have_local = fs::copy_file(src_script, tmp_ps1, fs::copy_options::overwrite_existing, ec);
+    }
+
+    // IMPORTANT: hpcm.exe must exit BEFORE Remove-AppxPackage runs, because Windows AppX
+    // terminates any live process (and its child tree) belonging to the MSIX package being removed.
+    // Launching PowerShell in a new process group with -WaitPid <pid> lets hpcm.exe exit immediately
+    // while uninstall.ps1 completes cleanly and removes 100% of %LOCALAPPDATA%\HPCM + itself.
+    std::wstring ps_cmd;
+    if (have_local) {
+        ps_cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + tmp_ps1.wstring() +
+                 L"\" -Yes -SelfDelete -WaitPid " + std::to_wstring(pid);
+        if (keep_models) ps_cmd += L" -KeepModels";
+    } else {
+        ps_cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& { $s = irm 'https://raw.githubusercontent.com/JackB-4/hpcm-win/main/uninstall.ps1'; & ([scriptblock]::Create($s)) -Yes -WaitPid " +
+                 std::to_wstring(pid);
+        if (keep_models) ps_cmd += L" -KeepModels";
+        ps_cmd += L" }\"";
+    }
+
+    printf("Launching HPCM Win uninstaller...\n");
+    fflush(stdout);
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(nullptr, ps_cmd.data(), nullptr, nullptr, TRUE, CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si, &pi)) {
+        fprintf(stderr, "Failed to launch uninstaller (err %lu).\n", GetLastError());
+        return 1;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+}
+
 void print_help() {
     printf(
         "HPCM v%s - Native GPU (CUDA PTX / D3D12 SM6.4) & Multi-ISA CPU Neural Image Codec\n\n"
@@ -189,6 +269,7 @@ void print_help() {
         "  hpcm bench  [image] [--model path.hpcmq] [--auto|--gpu|--cuda|--d3d12|--cpu] [--iters N]\n"
         "  hpcm service <start|stop|status>\n"
         "  hpcm update [--check] [--force]\n"
+        "  hpcm uninstall [--keep-models] [--yes]\n"
         "  hpcm version\n\n"
         "One-line install / OTA update:\n"
         "  irm https://raw.githubusercontent.com/JackB-4/hpcm-win/main/install.ps1 | iex\n",
@@ -216,7 +297,7 @@ int main(int argc, char** argv) {
     std::string cmd = argv[1];
     // Handle direct Explorer file double-click / context menu (hpcm.exe <filepath>)
     if (cmd != "encode" && cmd != "decode" && cmd != "info" && cmd != "bench" &&
-        cmd != "service" && cmd != "update" && cmd != "version" && cmd != "-h" && cmd != "--help") {
+        cmd != "service" && cmd != "update" && cmd != "uninstall" && cmd != "version" && cmd != "-h" && cmd != "--help") {
         fs::path p = hpcm::utf8_to_wide(cmd);
         if (fs::exists(p)) {
             auto ext = p.extension().wstring();
@@ -286,6 +367,15 @@ int main(int argc, char** argv) {
             if (std::strcmp(argv[i], "--force") == 0) force = true;
         }
         return cmd_update(check_only, force);
+    }
+
+    if (cmd == "uninstall") {
+        bool keep_models = false, yes = false;
+        for (int i = 2; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--keep-models") == 0) keep_models = true;
+            if (std::strcmp(argv[i], "--yes") == 0 || std::strcmp(argv[i], "-y") == 0) yes = true;
+        }
+        return cmd_uninstall(keep_models, yes);
     }
 
     if (cmd == "service") {
