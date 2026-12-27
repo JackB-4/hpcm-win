@@ -23,7 +23,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stage "Assets") | Out-Null
 
 # Copy manifest + native codec binaries into MSIX staging folder
 Copy-Item (Join-Path $scriptDir "AppxManifest.xml") (Join-Path $stage "AppxManifest.xml") -Force
-foreach ($f in @("hpcm_core.dll", "hpcm_wic.dll", "hpcm.exe", "hpcm_svc.exe")) {
+foreach ($f in @("hpcm_core.dll", "hpcm_wic.dll", "hpcm.exe", "hpcm_gui.exe", "hpcm_svc.exe")) {
     $src = Join-Path $BinDir $f
     if (-not (Test-Path $src)) { throw "Missing required binary for MSIX: $src" }
     Copy-Item $src (Join-Path $stage $f) -Force

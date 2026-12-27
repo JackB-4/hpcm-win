@@ -150,4 +150,45 @@ inline bool client_decode_via_service(
     return ok;
 }
 
+// Client helper: try encoding RGB8 via warm background service (returns false if unavailable -> fallback in-proc)
+inline bool client_encode_via_service(
+    const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t thumb_max_dim,
+    std::vector<uint8_t>& out_hpcm,
+    double* out_ms = nullptr, bool* out_gpu = nullptr)
+{
+    size_t rgb_bytes = (size_t)w * h * 3;
+    if (!rgb || w == 0 || h == 0 || rgb_bytes > 128u * 1024 * 1024) return false;
+
+    HANDLE hPipe = CreateFileW(PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hPipe == INVALID_HANDLE_VALUE) return false;
+
+    IpcReqHeader req = {};
+    req.magic = IPC_MAGIC;
+    req.cmd = CMD_ENCODE;
+    req.flags = thumb_max_dim;
+    req.payload_len = (uint32_t)rgb_bytes;
+    req.width = w;
+    req.height = h;
+
+    if (!write_exact(hPipe, &req, sizeof(req)) || !write_exact(hPipe, rgb, rgb_bytes)) {
+        CloseHandle(hPipe);
+        return false;
+    }
+
+    IpcRespHeader resp = {};
+    if (!read_exact(hPipe, &resp, sizeof(resp)) || resp.magic != IPC_MAGIC || resp.status != 0 || resp.payload_len == 0) {
+        CloseHandle(hPipe);
+        return false;
+    }
+
+    out_hpcm.resize(resp.payload_len);
+    bool ok = read_exact(hPipe, out_hpcm.data(), resp.payload_len);
+    CloseHandle(hPipe);
+    if (ok) {
+        if (out_ms) *out_ms = resp.elapsed_ms;
+        if (out_gpu) *out_gpu = (resp.used_gpu != 0);
+    }
+    return ok;
+}
+
 } // namespace hpcm_ipc

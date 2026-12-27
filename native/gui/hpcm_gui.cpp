@@ -14,6 +14,7 @@
 #include "../include/hpcm_capi.h"
 #include "../include/hpcm_format.h"
 #include "../include/hpcm_ipc.h"
+#include "../include/hpcm_progress.h"
 #include "../include/hpcm_wic_io.h"
 
 #include <chrono>
@@ -194,7 +195,14 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
         return 1;
     }
 
-    // Decode via warm background service first (~25-30ms on GPU), falling back in-proc if cold
+    // Decode via warm background service first (~25-30ms on GPU), falling back in-proc if cold.
+    // Show native Windows progress bar only if decoding exceeds 200 ms (zero flicker on fast GPU opens!).
+    hpcm::ScopedWindowsProgress progress(
+        L"HPCM — Opening Image",
+        L"Decoding " + p.filename().wstring(),
+        L"Preparing image for Windows Photos...",
+        200);
+
     std::vector<uint8_t> bgra;
     uint32_t w = 0, h = 0;
     bool ok = hpcm_ipc::client_decode_via_service(blob.data(), blob.size(), true, bgra, w, h);
@@ -202,11 +210,13 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
         start_service_bg();
         HpcmFileInfo info = {};
         if (hpcm_probe_memory(blob.data(), blob.size(), &info) != 0) {
+            progress.close();
             MessageBoxW(nullptr, hpcm::utf8_to_wide(hpcm_last_error()).c_str(), L"HPCM", MB_ICONERROR);
             return 1;
         }
         std::string mp = find_model_for_hash(info.model_hash);
         if (mp.empty()) {
+            progress.close();
             MessageBoxW(nullptr, L"No matching .hpcmq model found in %LOCALAPPDATA%\\HPCM\\models.", L"HPCM", MB_ICONWARNING);
             return 1;
         }
@@ -222,19 +232,24 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
         }
     }
     if (!ok) {
+        progress.close();
         MessageBoxW(nullptr, L"Failed to decode .hpcm image.", L"HPCM", MB_ICONERROR);
         return 1;
     }
 
-    // Save decoded PNG into %TEMP%\hpcm_view\ and prune previews older than 24h
+    // Save decoded PNG into %TEMP%\hpcm_view\<hash>\<stem>.png (clean title bar in Photos)
+    // and prune cached previews older than 1 hour.
     fs::path view_dir = fs::temp_directory_path(ec) / L"hpcm_view";
     fs::create_directories(view_dir, ec);
     {
-        auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(24);
+        auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(1);
         for (auto& ent : fs::directory_iterator(view_dir, ec)) {
-            if (!ent.is_regular_file(ec)) continue;
             auto ft = ent.last_write_time(ec);
-            if (!ec && ft < cutoff) fs::remove(ent.path(), ec);
+            if (!ec && ft < cutoff) {
+                std::error_code rm_ec;
+                if (ent.is_directory(rm_ec)) fs::remove_all(ent.path(), rm_ec);
+                else fs::remove(ent.path(), rm_ec);
+            }
         }
     }
 
@@ -242,15 +257,182 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
     uint64_t h64 = fnv1a_64(hash_key.data(), hash_key.size() * sizeof(wchar_t));
     wchar_t hex[20];
     swprintf_s(hex, L"%08llx", (unsigned long long)(h64 & 0xFFFFFFFFULL));
-    fs::path out_png = view_dir / (p.stem().wstring() + L"_" + hex + L".png");
+    fs::path sub_dir = view_dir / hex;
+    fs::create_directories(sub_dir, ec);
+    fs::path out_png = sub_dir / (p.stem().wstring() + L".png");
 
     std::string werr;
     if (!hpcm::wic_save_png_rgba(hpcm::wide_to_utf8(out_png.wstring()), bgra.data(), w, h, true, werr)) {
+        progress.close();
         MessageBoxW(nullptr, hpcm::utf8_to_wide(werr).c_str(), L"HPCM", MB_ICONERROR);
         return 1;
     }
 
+    progress.close();
     launch_in_windows_photos(out_png);
+    return 0;
+}
+
+// Explorer right-click "Compress to .hpcm" with native Windows transfer progress dialog (zero console window!)
+int encode_file_with_progress(const std::wstring& in_wpath) {
+    fs::path in_p(in_wpath);
+    std::error_code ec;
+    if (!fs::exists(in_p, ec)) {
+        MessageBoxW(nullptr, (L"File not found:\n" + in_wpath).c_str(), L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+    fs::path out_p = in_p;
+    out_p.replace_extension(L".hpcm");
+
+    hpcm::ScopedWindowsProgress progress(
+        L"HPCM — Compressing",
+        L"Compressing " + in_p.filename().wstring() + L" \u2192 " + out_p.filename().wstring(),
+        L"Running neural image encoder...",
+        0);
+
+    std::vector<uint8_t> rgb;
+    uint32_t w = 0, h = 0;
+    std::string err;
+    if (!hpcm::wic_load_rgb8(hpcm::wide_to_utf8(in_p.wstring()), rgb, w, h, err)) {
+        progress.close();
+        MessageBoxW(nullptr, hpcm::utf8_to_wide(err).c_str(), L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+
+    std::vector<uint8_t> hpcm_bytes;
+    bool ok = hpcm_ipc::client_encode_via_service(rgb.data(), w, h, 160, hpcm_bytes);
+    if (!ok) {
+        start_service_bg();
+        std::string mp = find_model_for_hash(0);
+        if (mp.empty()) {
+            progress.close();
+            MessageBoxW(nullptr, L"No .hpcmq model found in %LOCALAPPDATA%\\HPCM\\models.", L"HPCM", MB_ICONWARNING);
+            return 1;
+        }
+        HpcmContext* ctx = hpcm_create(mp.c_str(), HPCM_DEVICE_AUTO, 0);
+        if (!ctx) {
+            progress.close();
+            MessageBoxW(nullptr, hpcm::utf8_to_wide(hpcm_last_error()).c_str(), L"HPCM", MB_ICONERROR);
+            return 1;
+        }
+        uint8_t* buf = nullptr;
+        size_t sz = 0;
+        int32_t rc = hpcm_encode_rgb(ctx, rgb.data(), w, h, w * 3, 160, &buf, &sz, nullptr);
+        if (rc == 0 && buf) {
+            hpcm_bytes.assign(buf, buf + sz);
+            hpcm_free(buf);
+            ok = true;
+        } else {
+            err = hpcm_last_error();
+        }
+        hpcm_destroy(ctx);
+    }
+
+    if (!ok || hpcm_bytes.empty()) {
+        progress.close();
+        MessageBoxW(nullptr, hpcm::utf8_to_wide(err.empty() ? "Compression failed." : err).c_str(), L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+
+    HANDLE hf = CreateFileW(out_p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
+        progress.close();
+        MessageBoxW(nullptr, (L"Could not write output file:\n" + out_p.wstring()).c_str(), L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+    DWORD wr = 0;
+    BOOL wok = WriteFile(hf, hpcm_bytes.data(), (DWORD)hpcm_bytes.size(), &wr, nullptr);
+    CloseHandle(hf);
+    if (!wok || wr != hpcm_bytes.size()) {
+        progress.close();
+        MessageBoxW(nullptr, L"Failed to write compressed .hpcm file.", L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+
+    SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, out_p.c_str(), nullptr);
+    progress.close();
+    return 0;
+}
+
+// Explorer right-click "Convert to PNG" with native Windows transfer progress dialog (zero console window!)
+int decode_file_with_progress(const std::wstring& in_wpath) {
+    fs::path in_p(in_wpath);
+    std::error_code ec;
+    if (!fs::exists(in_p, ec)) {
+        MessageBoxW(nullptr, (L"File not found:\n" + in_wpath).c_str(), L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+    fs::path out_p = in_p;
+    out_p.replace_extension(L".png");
+
+    hpcm::ScopedWindowsProgress progress(
+        L"HPCM — Decoding",
+        L"Decoding " + in_p.filename().wstring() + L" \u2192 " + out_p.filename().wstring(),
+        L"Running neural image decoder...",
+        0);
+
+    std::vector<uint8_t> blob;
+    HANDLE hf = CreateFileW(in_p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
+        progress.close();
+        MessageBoxW(nullptr, (L"Cannot open file:\n" + in_wpath).c_str(), L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+    LARGE_INTEGER sz = {};
+    GetFileSizeEx(hf, &sz);
+    blob.resize((size_t)sz.QuadPart);
+    DWORD rd = 0;
+    BOOL rok = ReadFile(hf, blob.data(), (DWORD)blob.size(), &rd, nullptr);
+    CloseHandle(hf);
+    if (!rok || rd != blob.size() || blob.size() < 16) {
+        progress.close();
+        MessageBoxW(nullptr, L"Invalid or unreadable .hpcm file.", L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+
+    std::vector<uint8_t> bgra;
+    uint32_t w = 0, h = 0;
+    bool ok = hpcm_ipc::client_decode_via_service(blob.data(), blob.size(), true, bgra, w, h);
+    if (!ok) {
+        start_service_bg();
+        HpcmFileInfo info = {};
+        if (hpcm_probe_memory(blob.data(), blob.size(), &info) != 0) {
+            progress.close();
+            MessageBoxW(nullptr, hpcm::utf8_to_wide(hpcm_last_error()).c_str(), L"HPCM", MB_ICONERROR);
+            return 1;
+        }
+        std::string mp = find_model_for_hash(info.model_hash);
+        if (mp.empty()) {
+            progress.close();
+            MessageBoxW(nullptr, L"No matching .hpcmq model found in %LOCALAPPDATA%\\HPCM\\models.", L"HPCM", MB_ICONWARNING);
+            return 1;
+        }
+        HpcmContext* ctx = hpcm_create(mp.c_str(), HPCM_DEVICE_AUTO, 0);
+        if (ctx) {
+            uint8_t* pix = nullptr;
+            if (hpcm_decode_memory(ctx, blob.data(), blob.size(), 1, &pix, &w, &h, nullptr) == 0 && pix) {
+                bgra.assign(pix, pix + (size_t)w * h * 4);
+                hpcm_free(pix);
+                ok = true;
+            }
+            hpcm_destroy(ctx);
+        }
+    }
+    if (!ok) {
+        progress.close();
+        MessageBoxW(nullptr, L"Failed to decode .hpcm file.", L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+
+    std::string werr;
+    if (!hpcm::wic_save_png_rgba(hpcm::wide_to_utf8(out_p.wstring()), bgra.data(), w, h, true, werr)) {
+        progress.close();
+        MessageBoxW(nullptr, hpcm::utf8_to_wide(werr).c_str(), L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+
+    SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, out_p.c_str(), nullptr);
+    progress.close();
     return 0;
 }
 
@@ -456,7 +638,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         DragAcceptFiles(hwnd, TRUE);
         scan_models();
-        append_log(L"HPCM v2.3.0 ready. Drop any PNG/JPG/WebP or .hpcm file, or rename files directly in Explorer.");
+        append_log(L"HPCM v2.3.1 ready. Drop any PNG/JPG/WebP or .hpcm file, or rename files directly in Explorer.");
         return 0;
     }
     case WM_DROPFILES: {
@@ -548,6 +730,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     // Handle silent Windows Photos double-click launcher BEFORE creating any UI window (zero flash!)
+    // Triggers on BOTH `--open-photos <file.hpcm>` (classic ProgId) AND bare `<file.hpcm>` (MSIX FileTypeAssociation).
+    // Pass `--gui <file>` to explicitly open the HPCM GUI window.
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::wstring init_file;
@@ -557,8 +741,28 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
             LocalFree(argv);
             return open_hpcm_in_photos_silent(target);
         }
-        if (argc >= 2) {
-            init_file = argv[1];
+        if (argc >= 3 && std::wstring(argv[1]) == L"--encode") {
+            std::wstring target = argv[2];
+            LocalFree(argv);
+            return encode_file_with_progress(target);
+        }
+        if (argc >= 3 && std::wstring(argv[1]) == L"--decode") {
+            std::wstring target = argv[2];
+            LocalFree(argv);
+            return decode_file_with_progress(target);
+        }
+        if (argc >= 3 && std::wstring(argv[1]) == L"--gui") {
+            init_file = argv[2];
+        } else if (argc >= 2 && std::wstring(argv[1]) != L"--gui") {
+            std::wstring arg1 = argv[1];
+            fs::path p1(arg1);
+            std::wstring ext = p1.extension().wstring();
+            for (auto& c : ext) c = (wchar_t)towlower(c);
+            if (ext == L".hpcm") {
+                LocalFree(argv);
+                return open_hpcm_in_photos_silent(arg1);
+            }
+            init_file = arg1;
         }
         LocalFree(argv);
     }

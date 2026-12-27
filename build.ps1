@@ -63,7 +63,7 @@ Invoke-MSVC "[3/6] Building hpcm_wic.dll" (
 # 4. Build hpcm_svc.exe (Warm background codec service + Rename-to-Convert watcher)
 Invoke-MSVC "[4/6] Building hpcm_svc.exe" (
     "cl $cflags `"$native\service\hpcm_svc.cpp`" " +
-    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_svc.exe`" /link /SUBSYSTEM:WINDOWS `"$binDir\hpcm_core.lib`" ole32.lib oleaut32.lib shell32.lib advapi32.lib windowscodecs.lib"
+    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_svc.exe`" /link /SUBSYSTEM:WINDOWS `"$binDir\hpcm_core.lib`" user32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib windowscodecs.lib"
 )
 
 # 5. Build hpcm.exe (CLI + Bench + OTA Updater) & hpcm_gui.exe (Native Win32 GUI + Photos Launcher)

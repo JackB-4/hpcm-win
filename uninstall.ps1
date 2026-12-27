@@ -85,6 +85,8 @@ $regKeys = @(
     "HKCU:\Software\Classes\CLSID\{C8D32E5B-9F4A-4C12-8A6E-3E7C5D9B2A03}",
     "HKCU:\Software\Classes\.hpcm",
     "HKCU:\Software\Classes\HPCM.Image.2",
+    "HKCU:\Software\Classes\HPCMTool.hpcm",
+    "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.hpcm",
     "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM",
     "HKCU:\Software\HPCM",
     "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HPCMWin"

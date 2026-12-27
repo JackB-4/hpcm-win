@@ -10,7 +10,7 @@
   <Identity
     Name="JackB4.HPCMImageExtension"
     Publisher="CN=HPCMImageExtension"
-    Version="2.3.0.0"
+    Version="2.3.1.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
@@ -28,7 +28,7 @@
   </Resources>
 
   <Applications>
-    <Application Id="App" EntryPoint="Windows.FullTrustApplication" Executable="hpcm.exe">
+    <Application Id="App" EntryPoint="Windows.FullTrustApplication" Executable="hpcm_gui.exe">
       <uap:VisualElements
         DisplayName="HPCM Image Codec"
         Description="Native GPU/CPU decoder for .hpcm neural compressed images (LIC-HPCM)"
@@ -38,16 +38,6 @@
         AppListEntry="none" />
 
       <Extensions>
-        <!-- Modern File Type Association for .hpcm -->
-        <uap:Extension Category="windows.fileTypeAssociation">
-          <uap:FileTypeAssociation Name="hpcm_image">
-            <uap:DisplayName>HPCM Neural Compressed Image</uap:DisplayName>
-            <uap:SupportedFileTypes>
-              <uap:FileType ContentType="image/x-hpcm">.hpcm</uap:FileType>
-            </uap:SupportedFileTypes>
-          </uap:FileTypeAssociation>
-        </uap:Extension>
-
         <!-- AppExtension advertising our WIC decoder to imaging hosts -->
         <uap3:Extension Category="windows.appExtension">
           <uap3:AppExtension

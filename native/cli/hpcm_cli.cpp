@@ -29,7 +29,7 @@
 
 namespace fs = std::filesystem;
 
-static constexpr const char* HPCM_VERSION = "2.3.0";
+static constexpr const char* HPCM_VERSION = "2.3.1";
 static constexpr const char* GITHUB_OWNER = "JackB-4";
 static constexpr const char* GITHUB_REPO  = "hpcm-win";
 
@@ -342,7 +342,15 @@ int main(int argc, char** argv) {
             auto ext = p.extension().wstring();
             for (auto& c : ext) c = (wchar_t)towlower(c);
             if (ext == L".hpcm") {
-                // Quick decode to temp PNG & open
+                // Delegate cleanly to silent Windows Photos launcher (no orphaned %TEMP%\*_decoded.png)
+                fs::path gui = fs::path(get_exe_dir()) / L"hpcm_gui.exe";
+                if (!fs::exists(gui)) gui = fs::path(get_local_appdata_hpcm()) / L"bin" / L"hpcm_gui.exe";
+                if (fs::exists(gui)) {
+                    std::wstring args = L"--open-photos \"" + p.wstring() + L"\"";
+                    HINSTANCE r = ShellExecuteW(nullptr, L"open", gui.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
+                    if ((INT_PTR)r > 32) return 0;
+                }
+                // Fallback if hpcm_gui.exe is unavailable
                 std::vector<uint8_t> blob;
                 HANDLE hf = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
                 if (hf != INVALID_HANDLE_VALUE) {
@@ -370,7 +378,10 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (ok) {
-                    fs::path tmp = fs::temp_directory_path() / (p.stem().wstring() + L"_decoded.png");
+                    std::error_code ec;
+                    fs::path view_dir = fs::temp_directory_path(ec) / L"hpcm_view";
+                    fs::create_directories(view_dir, ec);
+                    fs::path tmp = view_dir / (p.stem().wstring() + L".png");
                     std::string err;
                     hpcm::wic_save_png_rgba(hpcm::wide_to_utf8(tmp.wstring()), bgra.data(), w, h, true, err);
                     ShellExecuteW(nullptr, L"open", tmp.c_str(), nullptr, nullptr, SW_SHOWNORMAL);

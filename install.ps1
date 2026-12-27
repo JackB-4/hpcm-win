@@ -75,7 +75,7 @@ $localZip = ""
 
 if ($LocalBuildDir) {
     $LocalBuildDir = (Resolve-Path $LocalBuildDir).Path
-    $targetTag = "v2.3.0-local"
+    $targetTag = "v2.3.1-local"
     $localZip = Join-Path $LocalBuildDir "hpcm-win-x64.zip"
     if (-not (Test-Path $localZip)) { throw "Local release zip not found: $localZip" }
     Write-Step "Installing from local build: $LocalBuildDir"
@@ -86,7 +86,7 @@ if ($LocalBuildDir) {
     } else {
         "https://api.github.com/repos/$Repo/releases/tags/$Version"
     }
-    $headers = @{ "User-Agent" = "HPCM-Installer/2.3"; "Accept" = "application/vnd.github+json" }
+    $headers = @{ "User-Agent" = "HPCM-Installer/2.3.1"; "Accept" = "application/vnd.github+json" }
     $rel = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 30
     $targetTag = [string]$rel.tag_name
     $zipAsset = $rel.assets | Where-Object { $_.name -eq "hpcm-win-x64.zip" } | Select-Object -First 1
@@ -238,87 +238,8 @@ if (-not $hasBin) {
     Write-Ok "Added $BinDir to User PATH"
 }
 
-# Register native WIC Codec + Explorer Thumbnail Provider
-Write-Step "Registering Windows Imaging Component (WIC) codec & File Explorer thumbnails..."
-$wicDll = Join-Path $BinDir "hpcm_wic.dll"
-$regProc = Start-Process -FilePath "regsvr32.exe" -ArgumentList "/s", "`"$wicDll`"" -Wait -PassThru
-if ($regProc.ExitCode -eq 0) {
-    Write-Ok "Registered WIC Decoder & Explorer IThumbnailProvider"
-} else {
-    Write-Warn "regsvr32 returned exit code $($regProc.ExitCode)"
-}
-
-# Register .hpcm default app -> Windows Photos (silent launcher, zero console flash) + Explorer context menus
-$hpcmExe = Join-Path $BinDir "hpcm.exe"
-$guiExe  = Join-Path $BinDir "hpcm_gui.exe"
-$svcExe  = Join-Path $BinDir "hpcm_svc.exe"
-
-Write-Step "Setting Windows Photos as default app for .hpcm files..."
-New-Item -Path "HKCU:\Software\Classes\.hpcm" -Force | Out-Null
-Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm" -Name "(default)"     -Value "HPCM.Image.2"
-Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm" -Name "Content Type"  -Value "image/x-hpcm"
-Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm" -Name "PerceivedType" -Value "image"
-
-# Advertise both Windows Photos and HPCM in Open With
-New-Item -Path "HKCU:\Software\Classes\.hpcm\OpenWithProgids" -Force | Out-Null
-Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm\OpenWithProgids" -Name "HPCM.Image.2"                        -Value ""
-Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm\OpenWithProgids" -Name "AppX43hnxtbyyps62jhe9sqpdzxn1790zetc" -Value ""
-
-New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\DefaultIcon" -Force | Out-Null
-Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2"             -Name "(default)" -Value "HPCM Neural Compressed Image"
-Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\DefaultIcon" -Name "(default)" -Value "`"$guiExe`",0"
-
-# Default double-click action -> decode via warm GPU service & open seamlessly in Windows Photos
-New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\open\command" -Force | Out-Null
-Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\open"         -Name "(default)" -Value "Open in Photos"
-Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\open\command" -Name "(default)" -Value "`"$guiExe`" --open-photos `"%1`""
-
-# Secondary context menu actions for .hpcm
-New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\OpenInHPCM\command" -Force | Out-Null
-Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\OpenInHPCM"         -Name "(default)" -Value "Open in HPCM App"
-Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\OpenInHPCM\command" -Name "(default)" -Value "`"$guiExe`" `"%1`""
-
-New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG\command" -Force | Out-Null
-Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG"         -Name "(default)" -Value "Convert to PNG (HPCM)"
-Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG\command" -Name "(default)" -Value "`"$hpcmExe`" decode `"%1`""
-
-# Context menu on standard images -> Compress to .hpcm
-New-Item -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM\command" -Force | Out-Null
-Set-ItemProperty -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM"         -Name "(default)" -Value "Compress to .hpcm (HPCM)"
-Set-ItemProperty -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM\command" -Name "(default)" -Value "`"$hpcmExe`" encode `"%1`""
-Write-Ok "Configured Windows Photos as default app for .hpcm & registered context menus"
-
-# Configure Rename-to-Convert login auto-start (HKCU\...\Run\HPCMService)
-$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-if (-not $NoWatch) {
-    New-Item -Path $runKey -Force | Out-Null
-    Set-ItemProperty -Path $runKey -Name "HPCMService" -Value "`"$svcExe`" --idle-timeout 300 --lazy"
-    Write-Ok "Enabled automatic rename-to-convert (photo.png <-> photo.hpcm across %USERPROFILE%)"
-} else {
-    Remove-ItemProperty -Path $runKey -Name "HPCMService" -ErrorAction SilentlyContinue
-    Write-Ok "Rename-to-convert watcher disabled (-NoWatch; enable anytime with 'hpcm watch on')"
-}
-
-# Register Windows Settings -> Apps -> Installed apps (Add/Remove Programs) entry
-$arpKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HPCMWin"
-New-Item -Path $arpKey -Force | Out-Null
-$cleanVer = $targetTag.TrimStart('v', 'V')
-$totalKb = [int](((Get-ChildItem -Path $InstallRoot -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum) / 1KB)
-if ($totalKb -lt 1024) { $totalKb = 1200 }
-Set-ItemProperty -Path $arpKey -Name "DisplayName"          -Value "HPCM Win"
-Set-ItemProperty -Path $arpKey -Name "DisplayVersion"       -Value $cleanVer
-Set-ItemProperty -Path $arpKey -Name "Publisher"            -Value "JackB-4"
-Set-ItemProperty -Path $arpKey -Name "InstallLocation"      -Value $InstallRoot
-Set-ItemProperty -Path $arpKey -Name "DisplayIcon"          -Value "$guiExe,0"
-Set-ItemProperty -Path $arpKey -Name "URLInfoAbout"         -Value "https://github.com/$Repo"
-Set-ItemProperty -Path $arpKey -Name "UninstallString"      -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$UninstPath`" -Yes"
-Set-ItemProperty -Path $arpKey -Name "QuietUninstallString" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$UninstPath`" -Yes"
-Set-ItemProperty -Path $arpKey -Name "EstimatedSize"        -Type DWord -Value $totalKb
-Set-ItemProperty -Path $arpKey -Name "NoModify"             -Type DWord -Value 1
-Set-ItemProperty -Path $arpKey -Name "NoRepair"             -Type DWord -Value 1
-Write-Ok "Registered in Windows Settings -> Installed apps (one-click uninstall)"
-
-# Check Windows Developer Mode before registering MSIX Windows 11 Photos Image Extension
+# Check Windows Developer Mode and register MSIX Image Extension BEFORE WIC/file associations
+# (removing any previous MSIX first prevents 0x80073CFB reinstall errors and prevents old MSIX cleanup from erasing WIC/ShellEx keys!)
 if (-not $NoMsix) {
     $skipMsixThisRun = $false
     Write-Step "Checking Windows Developer Mode for MSIX Image Extension..."
@@ -366,6 +287,9 @@ if (-not $NoMsix) {
         $manifestPath = Join-Path $BinDir "AppxManifest.xml"
         $msixPath     = Join-Path $BinDir "HPCMImageExtension.msix"
 
+        # Remove any existing dev-mode registration first so same-version or manifest updates always succeed cleanly
+        Get-AppxPackage -Name "JackB4.HPCMImageExtension" -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
+
         # Ensure minimal PNG assets exist next to AppxManifest.xml for loose Developer-Mode registration
         $assetsDir = Join-Path $BinDir "Assets"
         if ((Test-Path $manifestPath) -and (-not (Test-Path (Join-Path $assetsDir "StoreLogo.png")))) {
@@ -400,6 +324,113 @@ if (-not $NoMsix) {
         }
     }
 }
+
+# Register .hpcm default app -> Windows Photos (silent launcher, zero console flash) + Explorer context menus
+$hpcmExe = Join-Path $BinDir "hpcm.exe"
+$guiExe  = Join-Path $BinDir "hpcm_gui.exe"
+$svcExe  = Join-Path $BinDir "hpcm_svc.exe"
+
+Write-Step "Setting Windows Photos as default app for .hpcm files..."
+if (-not (Test-Path "HKCU:\Software\Classes\.hpcm")) {
+    New-Item -Path "HKCU:\Software\Classes\.hpcm" -Force | Out-Null
+}
+Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm" -Name "(default)"     -Value "HPCM.Image.2"
+Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm" -Name "Content Type"  -Value "image/x-hpcm"
+Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm" -Name "PerceivedType" -Value "image"
+
+# Remove competing OpenWithProgids on .hpcm so Windows 11 resolves HPCM.Image.2 unambiguously without an OpenWith popup!
+if (Test-Path "HKCU:\Software\Classes\.hpcm\OpenWithProgids") {
+    Remove-Item -Recurse -Force "HKCU:\Software\Classes\.hpcm\OpenWithProgids" -ErrorAction SilentlyContinue
+}
+
+New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\DefaultIcon" -Force | Out-Null
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2"             -Name "(default)" -Value "HPCM Neural Compressed Image"
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\DefaultIcon" -Name "(default)" -Value "`"$guiExe`",0"
+
+# Default double-click action -> decode via warm GPU service & open seamlessly in Windows Photos
+New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\open\command" -Force | Out-Null
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\open"         -Name "(default)" -Value "Open in Photos"
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\open\command" -Name "(default)" -Value "`"$guiExe`" --open-photos `"%1`""
+
+# Secondary context menu actions for .hpcm
+New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\OpenInHPCM\command" -Force | Out-Null
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\OpenInHPCM"         -Name "(default)" -Value "Open in HPCM App"
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\OpenInHPCM\command" -Name "(default)" -Value "`"$guiExe`" --gui `"%1`""
+
+New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG\command" -Force | Out-Null
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG"         -Name "(default)" -Value "Convert to PNG (HPCM)"
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG\command" -Name "(default)" -Value "`"$guiExe`" --decode `"%1`""
+
+# Context menu on standard images -> Compress to .hpcm (uses native Windows progress dialog, zero terminal window!)
+New-Item -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM\command" -Force | Out-Null
+Set-ItemProperty -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM"         -Name "(default)" -Value "Compress to .hpcm (HPCM)"
+Set-ItemProperty -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM\command" -Name "(default)" -Value "`"$guiExe`" --encode `"%1`""
+
+# Scrub stale legacy v1/v2.2 Explorer .hpcm overrides (e.g. HPCMTool.hpcm / console hpcm.exe) so double-click ALWAYS uses silent Photos launcher!
+if (Test-Path "HKCU:\Software\Classes\HPCMTool.hpcm") {
+    Remove-Item -Recurse -Force "HKCU:\Software\Classes\HPCMTool.hpcm" -ErrorAction SilentlyContinue
+}
+$fileExtsHpcm = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.hpcm"
+if (Test-Path $fileExtsHpcm) {
+    $ucKey = Join-Path $fileExtsHpcm "UserChoice"
+    $keepUserChoice = $false
+    if (Test-Path $ucKey) {
+        $ucProgId = (Get-ItemProperty -Path $ucKey -Name "ProgId" -ErrorAction SilentlyContinue).ProgId
+        if ($ucProgId -in @("HPCMTool.hpcm", "Applications\hpcm.exe", "hpcm_auto_file") -or ($ucProgId -like "AppX*")) {
+            Remove-Item -Recurse -Force $ucKey -ErrorAction SilentlyContinue
+        } else {
+            $keepUserChoice = $true
+        }
+    }
+    if (-not $keepUserChoice) {
+        Remove-Item -Recurse -Force $fileExtsHpcm -ErrorAction SilentlyContinue
+    }
+}
+
+# Clean up any orphaned legacy %TEMP%\*_decoded.png files from older versions
+Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Filter "*_decoded.png" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
+Write-Ok "Configured Windows Photos as default app for .hpcm & registered context menus"
+
+# Register native WIC Codec + Explorer Thumbnail Provider AFTER .hpcm key setup so ShellEx thumbnail keys are preserved!
+Write-Step "Registering Windows Imaging Component (WIC) codec & File Explorer thumbnails..."
+$wicDll = Join-Path $BinDir "hpcm_wic.dll"
+$regProc = Start-Process -FilePath "regsvr32.exe" -ArgumentList "/s", "`"$wicDll`"" -Wait -PassThru
+if ($regProc.ExitCode -eq 0) {
+    Write-Ok "Registered WIC Decoder & Explorer IThumbnailProvider"
+} else {
+    Write-Warn "regsvr32 returned exit code $($regProc.ExitCode)"
+}
+
+# Configure Rename-to-Convert login auto-start (HKCU\...\Run\HPCMService)
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+if (-not $NoWatch) {
+    New-Item -Path $runKey -Force | Out-Null
+    Set-ItemProperty -Path $runKey -Name "HPCMService" -Value "`"$svcExe`" --idle-timeout 300 --lazy"
+    Write-Ok "Enabled automatic rename-to-convert (photo.png <-> photo.hpcm across %USERPROFILE%)"
+} else {
+    Remove-ItemProperty -Path $runKey -Name "HPCMService" -ErrorAction SilentlyContinue
+    Write-Ok "Rename-to-convert watcher disabled (-NoWatch; enable anytime with 'hpcm watch on')"
+}
+
+# Register Windows Settings -> Apps -> Installed apps (Add/Remove Programs) entry
+$arpKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HPCMWin"
+New-Item -Path $arpKey -Force | Out-Null
+$cleanVer = $targetTag.TrimStart('v', 'V')
+$totalKb = [int](((Get-ChildItem -Path $InstallRoot -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum) / 1KB)
+if ($totalKb -lt 1024) { $totalKb = 1200 }
+Set-ItemProperty -Path $arpKey -Name "DisplayName"          -Value "HPCM Win"
+Set-ItemProperty -Path $arpKey -Name "DisplayVersion"       -Value $cleanVer
+Set-ItemProperty -Path $arpKey -Name "Publisher"            -Value "JackB-4"
+Set-ItemProperty -Path $arpKey -Name "InstallLocation"      -Value $InstallRoot
+Set-ItemProperty -Path $arpKey -Name "DisplayIcon"          -Value "$guiExe,0"
+Set-ItemProperty -Path $arpKey -Name "URLInfoAbout"         -Value "https://github.com/$Repo"
+Set-ItemProperty -Path $arpKey -Name "UninstallString"      -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$UninstPath`" -Yes"
+Set-ItemProperty -Path $arpKey -Name "QuietUninstallString" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$UninstPath`" -Yes"
+Set-ItemProperty -Path $arpKey -Name "EstimatedSize"        -Type DWord -Value $totalKb
+Set-ItemProperty -Path $arpKey -Name "NoModify"             -Type DWord -Value 1
+Set-ItemProperty -Path $arpKey -Name "NoRepair"             -Type DWord -Value 1
+Write-Ok "Registered in Windows Settings -> Installed apps (one-click uninstall)"
 
 # Notify Windows Explorer of PATH & file association updates
 Broadcast-ShellAndEnvChange

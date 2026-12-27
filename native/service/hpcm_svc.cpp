@@ -10,6 +10,7 @@
 #include "../include/hpcm_capi.h"
 #include "../include/hpcm_format.h"
 #include "../include/hpcm_ipc.h"
+#include "../include/hpcm_progress.h"
 #include "../include/hpcm_wic_io.h"
 
 #include <windows.h>
@@ -210,6 +211,16 @@ public:
         HpcmContext* ctx = get_context_locked(target_hash, err);
         if (!ctx) return -1;
         int32_t rc = hpcm_decode_memory(ctx, data, len, output_bgra, out_pix, out_w, out_h, out_st);
+        if (rc != 0) err = hpcm_last_error();
+        return rc;
+    }
+
+    int32_t encode_rgb(const uint8_t* rgb, uint32_t w, uint32_t h, int32_t thumb_max_dim, uint64_t req_hash,
+                       uint8_t** out_buf, size_t* out_size, HpcmStats* out_st, std::string& err) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        HpcmContext* ctx = get_context_locked(req_hash, err);
+        if (!ctx) return -1;
+        int32_t rc = hpcm_encode_rgb(ctx, rgb, w, h, w * 3, thumb_max_dim, out_buf, out_size, out_st);
         if (rc != 0) err = hpcm_last_error();
         return rc;
     }
@@ -535,6 +546,12 @@ private:
             if (is_hpcm) return; // already HPCM!
             if (!looks_like_standard_image(magic, rd)) return; // not an image!
 
+            hpcm::ScopedWindowsProgress progress(
+                L"HPCM — Compressing",
+                L"Compressing " + p.filename().wstring(),
+                L"Encoding neural image in-place...",
+                200);
+
             fs::path tmp_path = p.parent_path() / (p.stem().wstring() + L".hpcm_tmp_" +
                                 std::to_wstring(pid) + L"_" + std::to_wstring(seq) + L".hpcm");
             std::string err;
@@ -567,6 +584,12 @@ private:
         } else if (is_decode_target_ext(ext)) {
             // Rename-to-Decode: real HPCMBIT2 file renamed to *.png/.jpg/.jpeg/.bmp/.tif/.tiff
             if (!is_hpcm) return; // regular image rename — ignore!
+
+            hpcm::ScopedWindowsProgress progress(
+                L"HPCM — Decoding",
+                L"Decoding " + p.filename().wstring(),
+                L"Decompressing neural image in-place...",
+                200);
 
             fs::path tmp_path = p.parent_path() / (p.stem().wstring() + L".hpcm_tmp_" +
                                 std::to_wstring(pid) + L"_" + std::to_wstring(seq) + ext);
@@ -620,6 +643,21 @@ private:
     std::mutex self_mtx_;
     std::unordered_map<std::wstring, int64_t> self_writes_;
 };
+
+void prune_old_photo_previews() {
+    std::error_code ec;
+    fs::path view_dir = fs::temp_directory_path(ec) / L"hpcm_view";
+    if (ec || !fs::exists(view_dir, ec)) return;
+    auto cutoff = fs::file_time_type::clock::now() - std::chrono::minutes(10);
+    for (auto& ent : fs::directory_iterator(view_dir, ec)) {
+        auto ft = ent.last_write_time(ec);
+        if (!ec && ft < cutoff) {
+            std::error_code rm_ec;
+            if (ent.is_directory(rm_ec)) fs::remove_all(ent.path(), rm_ec);
+            else fs::remove(ent.path(), rm_ec);
+        }
+    }
+}
 
 } // namespace
 
@@ -709,6 +747,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                     if (idle_timeout_sec > 0) {
                         int64_t idle_sec = (now_steady_ms() - last_active_ms.load()) / 1000;
                         if (idle_sec >= idle_timeout_sec) {
+                            prune_old_photo_previews();
                             if (watch_active) {
                                 // Free 100% GPU VRAM & model weights while keeping the lightweight rename watcher alive!
                                 host.unload_if_loaded();
@@ -836,6 +875,35 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                             write_ov(pix, nbytes);
                         }
                         hpcm_free(pix);
+                    }
+                }
+                last_active_ms.store(now_steady_ms());
+            } else if (req.cmd == hpcm_ipc::CMD_ENCODE && req.payload_len > 0 && req.payload_len <= 128u * 1024 * 1024 &&
+                       req.width > 0 && req.height > 0 && (size_t)req.width * req.height * 3 == req.payload_len) {
+                last_active_ms.store(now_steady_ms());
+                std::vector<uint8_t> rgb(req.payload_len);
+                if (read_ov(rgb.data(), rgb.size())) {
+                    uint8_t* out_buf = nullptr;
+                    size_t out_sz = 0;
+                    HpcmStats st = {};
+                    std::string err;
+                    int32_t rc = host.encode_rgb(rgb.data(), req.width, req.height, (int32_t)req.flags, req.model_hash, &out_buf, &out_sz, &st, err);
+                    if (rc != 0 || !out_buf) {
+                        resp.status = (rc != 0) ? rc : -1;
+                        resp.payload_len = (uint32_t)err.size();
+                        write_ov(&resp, sizeof(resp));
+                        if (!err.empty()) write_ov(err.data(), err.size());
+                    } else {
+                        resp.status = 0;
+                        resp.width = req.width;
+                        resp.height = req.height;
+                        resp.payload_len = (uint32_t)out_sz;
+                        resp.elapsed_ms = st.elapsed_ms;
+                        resp.used_gpu = st.used_gpu;
+                        std::strncpy(resp.device_name, st.device_name, sizeof(resp.device_name) - 1);
+                        write_ov(&resp, sizeof(resp));
+                        write_ov(out_buf, out_sz);
+                        hpcm_free(out_buf);
                     }
                 }
                 last_active_ms.store(now_steady_ms());
