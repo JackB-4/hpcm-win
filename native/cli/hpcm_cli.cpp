@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -28,7 +29,7 @@
 
 namespace fs = std::filesystem;
 
-static constexpr const char* HPCM_VERSION = "2.2.0";
+static constexpr const char* HPCM_VERSION = "2.3.0";
 static constexpr const char* GITHUB_OWNER = "JackB-4";
 static constexpr const char* GITHUB_REPO  = "hpcm-win";
 
@@ -91,17 +92,54 @@ std::string find_default_model(uint64_t required_hash = 0) {
     return fallback;
 }
 
-bool send_service_cmd(uint32_t cmd, hpcm_ipc::IpcRespHeader& resp) {
+bool send_service_cmd(uint32_t cmd, hpcm_ipc::IpcRespHeader& resp, uint32_t flags = 0) {
     HANDLE hPipe = CreateFileW(hpcm_ipc::PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (hPipe == INVALID_HANDLE_VALUE) return false;
     hpcm_ipc::IpcReqHeader req = {};
     req.magic = hpcm_ipc::IPC_MAGIC;
     req.cmd = cmd;
+    req.flags = flags;
     bool ok = hpcm_ipc::write_exact(hPipe, &req, sizeof(req)) &&
               hpcm_ipc::read_exact(hPipe, &resp, sizeof(resp)) &&
               resp.magic == hpcm_ipc::IPC_MAGIC;
     CloseHandle(hPipe);
     return ok;
+}
+
+bool read_watch_enabled_reg() {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\HPCM", 0, KEY_READ, &hk) != ERROR_SUCCESS) return true;
+    DWORD val = 1, sz = sizeof(val), type = 0;
+    LSTATUS st = RegQueryValueExW(hk, L"WatchEnabled", nullptr, &type, (LPBYTE)&val, &sz);
+    RegCloseKey(hk);
+    return (st == ERROR_SUCCESS && type == REG_DWORD) ? (val != 0) : true;
+}
+
+bool set_watch_enabled_reg(bool enable) {
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\HPCM", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD val = enable ? 1u : 0u;
+    RegSetValueExW(hk, L"WatchEnabled", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+    RegCloseKey(hk);
+
+    // Sync Windows login auto-start entry (HKCU\...\Run\HPCMService)
+    HKEY hrun = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                        0, nullptr, 0, KEY_SET_VALUE, nullptr, &hrun, nullptr) == ERROR_SUCCESS) {
+        if (enable) {
+            fs::path svc = fs::path(get_exe_dir()) / L"hpcm_svc.exe";
+            if (!fs::exists(svc)) svc = fs::path(get_local_appdata_hpcm()) / L"bin" / L"hpcm_svc.exe";
+            std::wstring cmd = L"\"" + svc.wstring() + L"\" --idle-timeout 300 --lazy";
+            RegSetValueExW(hrun, L"HPCMService", 0, REG_SZ,
+                           (const BYTE*)cmd.c_str(), (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+        } else {
+            RegDeleteValueW(hrun, L"HPCMService");
+        }
+        RegCloseKey(hrun);
+    }
+    return true;
 }
 
 bool start_service_bg(const std::wstring& extra_args = L"--idle-timeout 300") {
@@ -264,9 +302,10 @@ void print_help() {
         "HPCM v%s - Native GPU (CUDA PTX / D3D12 SM6.4) & Multi-ISA CPU Neural Image Codec\n\n"
         "Usage:\n"
         "  hpcm encode <image> [out.hpcm] [--model path.hpcmq] [--auto|--gpu|--cuda|--d3d12|--cpu] [--no-thumb]\n"
-        "  hpcm decode <file.hpcm> [out.png] [--model path.hpcmq] [--auto|--gpu|--cuda|--d3d12|--cpu] [--open]\n"
+        "  hpcm decode <file.hpcm> [out.png|jpg|bmp|tif] [--model path.hpcmq] [--auto|--gpu|--cuda|--d3d12|--cpu] [--open]\n"
         "  hpcm info   <file.hpcm>\n"
         "  hpcm bench  [image] [--model path.hpcmq] [--auto|--gpu|--cuda|--d3d12|--cpu] [--iters N]\n"
+        "  hpcm watch  <on|off|status>          Toggle automatic rename-to-encode/decode watcher\n"
         "  hpcm service <start|stop|status>\n"
         "  hpcm update [--check] [--force]\n"
         "  hpcm uninstall [--keep-models] [--yes]\n"
@@ -296,7 +335,7 @@ int main(int argc, char** argv) {
 
     std::string cmd = argv[1];
     // Handle direct Explorer file double-click / context menu (hpcm.exe <filepath>)
-    if (cmd != "encode" && cmd != "decode" && cmd != "info" && cmd != "bench" &&
+    if (cmd != "encode" && cmd != "decode" && cmd != "info" && cmd != "bench" && cmd != "watch" &&
         cmd != "service" && cmd != "update" && cmd != "uninstall" && cmd != "version" && cmd != "-h" && cmd != "--help") {
         fs::path p = hpcm::utf8_to_wide(cmd);
         if (fs::exists(p)) {
@@ -378,18 +417,53 @@ int main(int argc, char** argv) {
         return cmd_uninstall(keep_models, yes);
     }
 
+    if (cmd == "watch") {
+        std::string sub = (argc >= 3) ? argv[2] : "status";
+        hpcm_ipc::IpcRespHeader resp = {};
+        if (sub == "on" || sub == "enable") {
+            set_watch_enabled_reg(true);
+            send_service_cmd(hpcm_ipc::CMD_STOP, resp);
+            Sleep(250);
+            if (!start_service_bg(L"--idle-timeout 300 --lazy")) {
+                fprintf(stderr, "Enabled rename watcher in registry, but could not locate hpcm_svc.exe.\n");
+                return 1;
+            }
+            for (int t = 0; t < 30; ++t) {
+                Sleep(100);
+                if (send_service_cmd(hpcm_ipc::CMD_PING, resp, 1)) break;
+            }
+            printf("Rename-to-convert watcher: ON (watching %%USERPROFILE%%; starts automatically at login).\n");
+            printf("  Rename any photo.png/.jpg -> photo.hpcm to compress, or photo.hpcm -> photo.png/.jpg to decompress.\n");
+            return 0;
+        } else if (sub == "off" || sub == "disable") {
+            set_watch_enabled_reg(false);
+            send_service_cmd(hpcm_ipc::CMD_STOP, resp);
+            Sleep(200);
+            printf("Rename-to-convert watcher: OFF (login auto-start removed; service stopped).\n");
+            return 0;
+        } else {
+            bool reg_on = read_watch_enabled_reg();
+            bool live = send_service_cmd(hpcm_ipc::CMD_PING, resp, 1);
+            printf("Rename-to-convert watcher: %s\n", reg_on ? "ON" : "OFF");
+            if (live) printf("Background service:        Running (%s)\n", resp.device_name);
+            else      printf("Background service:        Not running\n");
+            printf("Scope:                     %%USERPROFILE%% (skipping AppData, hidden/dot dirs, Temp, node_modules)\n");
+            return 0;
+        }
+    }
+
     if (cmd == "service") {
         std::string sub = (argc >= 3) ? argv[2] : "status";
         hpcm_ipc::IpcRespHeader resp = {};
         if (sub == "start") {
-            if (send_service_cmd(hpcm_ipc::CMD_PING, resp)) {
+            if (send_service_cmd(hpcm_ipc::CMD_PING, resp, 0)) {
                 printf("HPCM warm service already running (%s)\n", resp.device_name);
                 return 0;
             }
             if (!start_service_bg()) { fprintf(stderr, "Could not find hpcm_svc.exe\n"); return 1; }
             for (int t = 0; t < 40; ++t) {
                 Sleep(100);
-                if (send_service_cmd(hpcm_ipc::CMD_PING, resp)) {
+                if (send_service_cmd(hpcm_ipc::CMD_PING, resp, 0)) {
                     printf("HPCM warm service started (%s)\n", resp.device_name);
                     return 0;
                 }
@@ -401,8 +475,8 @@ int main(int argc, char** argv) {
             else printf("HPCM warm service was not running.\n");
             return 0;
         } else {
-            if (send_service_cmd(hpcm_ipc::CMD_PING, resp)) {
-                printf("Running (warm device: %s)\n", resp.device_name);
+            if (send_service_cmd(hpcm_ipc::CMD_PING, resp, 1)) {
+                printf("Running (%s)\n", resp.device_name);
                 return 0;
             }
             printf("Not running (auto-starts on demand when opening .hpcm images).\n");

@@ -60,18 +60,18 @@ Invoke-MSVC "[3/6] Building hpcm_wic.dll" (
     "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_wic.dll`" /link /DEF:`"$native\wic\hpcm_wic.def`" `"$binDir\hpcm_core.lib`" ole32.lib oleaut32.lib windowscodecs.lib advapi32.lib shell32.lib gdi32.lib"
 )
 
-# 4. Build hpcm_svc.exe (Warm background codec service)
+# 4. Build hpcm_svc.exe (Warm background codec service + Rename-to-Convert watcher)
 Invoke-MSVC "[4/6] Building hpcm_svc.exe" (
     "cl $cflags `"$native\service\hpcm_svc.cpp`" " +
-    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_svc.exe`" /link /SUBSYSTEM:WINDOWS `"$binDir\hpcm_core.lib`" ole32.lib oleaut32.lib shell32.lib advapi32.lib"
+    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_svc.exe`" /link /SUBSYSTEM:WINDOWS `"$binDir\hpcm_core.lib`" ole32.lib oleaut32.lib shell32.lib advapi32.lib windowscodecs.lib"
 )
 
-# 5. Build hpcm.exe (CLI + Bench + OTA Updater) & hpcm_gui.exe (Native Win32 GUI)
+# 5. Build hpcm.exe (CLI + Bench + OTA Updater) & hpcm_gui.exe (Native Win32 GUI + Photos Launcher)
 Invoke-MSVC "[5/6] Building hpcm.exe & hpcm_gui.exe" (
     "cl $cflags `"$native\cli\hpcm_cli.cpp`" " +
-    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm.exe`" /link `"$binDir\hpcm_core.lib`" ole32.lib oleaut32.lib shell32.lib windowscodecs.lib winhttp.lib && " +
+    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm.exe`" /link `"$binDir\hpcm_core.lib`" advapi32.lib ole32.lib oleaut32.lib shell32.lib windowscodecs.lib winhttp.lib && " +
     "cl $cflags `"$native\gui\hpcm_gui.cpp`" " +
-    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_gui.exe`" /link /SUBSYSTEM:WINDOWS `"$binDir\hpcm_core.lib`" user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib"
+    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_gui.exe`" /link /SUBSYSTEM:WINDOWS `"$binDir\hpcm_core.lib`" user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib oleaut32.lib windowscodecs.lib advapi32.lib"
 )
 
 # 6. Build MSIX Windows Image Extension package

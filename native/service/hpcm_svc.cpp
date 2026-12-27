@@ -1,7 +1,11 @@
-// HPCM Warm Codec Background Service (hpcm_svc.exe)
-// Keeps the quantized neural codec warm in GPU VRAM / CPU RAM so Windows Photos,
-// File Explorer, and CLI decode .hpcm images instantaneously (<100ms), then
-// automatically unloads VRAM and exits cleanly after idle timeout (default 5 min).
+// HPCM Warm Codec Background Service & Rename-to-Convert Watcher (hpcm_svc.exe)
+// 1. Keeps the quantized neural codec warm in GPU VRAM / CPU RAM so Windows Photos,
+//    File Explorer, and CLI decode .hpcm images instantaneously (<30ms on GPU).
+// 2. Watches %USERPROFILE% (skipping AppData, hidden/dot dirs, Temp, node_modules, etc.)
+//    so renaming image.png -> image.hpcm compresses automatically in-place, and renaming
+//    image.hpcm -> image.png/.jpg/.bmp/.tif decompresses automatically in-place.
+// 3. Automatically unloads GPU VRAM back to 0 MB after idle timeout (default 5 min) while
+//    keeping the lightweight (~3 MB RAM, 0% CPU) watcher alive; exits cleanly on CMD_STOP.
 #define NOMINMAX
 #include "../include/hpcm_capi.h"
 #include "../include/hpcm_format.h"
@@ -10,26 +14,41 @@
 
 #include <windows.h>
 #include <shlobj.h>
+
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwctype>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
 
 namespace {
 
+int64_t now_steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::wstring to_lower_w(std::wstring s) {
+    for (auto& ch : s) ch = (wchar_t)std::towlower(ch);
+    return s;
+}
+
 std::wstring get_exe_dir() {
     wchar_t buf[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    fs::path p(buf);
-    return p.parent_path().wstring();
+    return fs::path(buf).parent_path().wstring();
 }
 
 std::wstring get_local_appdata_hpcm() {
@@ -40,6 +59,33 @@ std::wstring get_local_appdata_hpcm() {
         return res;
     }
     return L"";
+}
+
+std::wstring get_user_profile_dir() {
+    wchar_t* p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &p)) && p) {
+        std::wstring res(p);
+        CoTaskMemFree(p);
+        if (!res.empty()) return res;
+    }
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) return std::wstring(buf, n);
+    return L"";
+}
+
+bool read_watch_enabled_registry(bool default_val = true) {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\HPCM", 0, KEY_READ, &hk) != ERROR_SUCCESS) {
+        return default_val;
+    }
+    DWORD val = default_val ? 1u : 0u;
+    DWORD sz = sizeof(val);
+    DWORD type = 0;
+    LSTATUS st = RegQueryValueExW(hk, L"WatchEnabled", nullptr, &type, (LPBYTE)&val, &sz);
+    RegCloseKey(hk);
+    if (st == ERROR_SUCCESS && type == REG_DWORD) return val != 0;
+    return default_val;
 }
 
 struct ModelCatalog {
@@ -56,8 +102,7 @@ struct ModelCatalog {
             if (dir.empty() || !fs::exists(dir, ec)) continue;
             for (auto& ent : fs::directory_iterator(dir, ec)) {
                 if (!ent.is_regular_file(ec)) continue;
-                auto ext = ent.path().extension().wstring();
-                for (auto& ch : ext) ch = (wchar_t)towlower(ch);
+                auto ext = to_lower_w(ent.path().extension().wstring());
                 if (ext != L".hpcmq") continue;
 
                 HANDLE hf = CreateFileW(ent.path().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -69,8 +114,7 @@ struct ModelCatalog {
                 if (rd == sizeof(hdr) && std::memcmp(hdr.magic, hpcm::HPCMQ_MAGIC, 8) == 0) {
                     std::string u8 = hpcm::wide_to_utf8(ent.path().wstring());
                     by_hash[hdr.model_hash] = u8;
-                    std::wstring stem = ent.path().stem().wstring();
-                    for (auto& ch : stem) ch = (wchar_t)towlower(ch);
+                    std::wstring stem = to_lower_w(ent.path().stem().wstring());
                     int rank = 1;
                     if (stem.find(L"hpcm-v2") != std::wstring::npos) rank = 3;
                     else if (stem.find(L"general") != std::wstring::npos) rank = 2;
@@ -112,10 +156,95 @@ public:
     }
 
     ~ServiceHost() {
-        if (ctx_) hpcm_destroy(ctx_);
+        unload_if_loaded();
     }
 
-    HpcmContext* get_context(uint64_t hash, std::string& err) {
+    void warm_default() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        std::string ignore;
+        get_context_locked(0, ignore);
+    }
+
+    void unload_if_loaded() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (ctx_) {
+            hpcm_destroy(ctx_);
+            ctx_ = nullptr;
+        }
+    }
+
+    bool ping(uint64_t hash, bool peek_only, bool watch_active, int32_t& out_used_gpu, char* out_dev, size_t dev_sz) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (peek_only) {
+            if (ctx_) {
+                out_used_gpu = hpcm_is_gpu(ctx_);
+                std::snprintf(out_dev, dev_sz, "%s%s",
+                              hpcm_device_name(ctx_),
+                              watch_active ? " | rename-watch: ON" : "");
+            } else {
+                out_used_gpu = 0;
+                std::snprintf(out_dev, dev_sz, "%s",
+                              watch_active ? "Standby (0 MB VRAM) | rename-watch: ON"
+                                           : "Standby (0 MB VRAM)");
+            }
+            return true;
+        }
+        std::string err;
+        HpcmContext* ctx = get_context_locked(hash, err);
+        if (!ctx) return false;
+        out_used_gpu = hpcm_is_gpu(ctx);
+        std::snprintf(out_dev, dev_sz, "%s%s",
+                      hpcm_device_name(ctx),
+                      watch_active ? " | rename-watch: ON" : "");
+        return true;
+    }
+
+    int32_t decode_memory(const uint8_t* data, size_t len, uint64_t req_hash, int output_bgra,
+                          uint8_t** out_pix, uint32_t* out_w, uint32_t* out_h, HpcmStats* out_st, std::string& err) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        HpcmFileInfo info = {};
+        uint64_t target_hash = req_hash;
+        if (hpcm_probe_memory(data, len, &info) == 0 && info.model_hash != 0) {
+            target_hash = info.model_hash;
+        }
+        HpcmContext* ctx = get_context_locked(target_hash, err);
+        if (!ctx) return -1;
+        int32_t rc = hpcm_decode_memory(ctx, data, len, output_bgra, out_pix, out_w, out_h, out_st);
+        if (rc != 0) err = hpcm_last_error();
+        return rc;
+    }
+
+    bool encode_file_to_path(const std::wstring& src_path, const std::wstring& dst_path, int thumb_dim, std::string& err) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        HpcmContext* ctx = get_context_locked(0, err);
+        if (!ctx) return false;
+        std::string src_u8 = hpcm::wide_to_utf8(src_path);
+        std::string dst_u8 = hpcm::wide_to_utf8(dst_path);
+        HpcmStats st = {};
+        int32_t rc = hpcm_encode_file(ctx, src_u8.c_str(), dst_u8.c_str(), thumb_dim, &st);
+        if (rc != 0) { err = hpcm_last_error(); return false; }
+        return true;
+    }
+
+    bool decode_file_to_image(const std::wstring& src_path, const std::wstring& dst_path, std::string& err) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        std::string src_u8 = hpcm::wide_to_utf8(src_path);
+        HpcmFileInfo info = {};
+        if (hpcm_probe_file(src_u8.c_str(), &info) != 0) {
+            err = hpcm_last_error();
+            return false;
+        }
+        HpcmContext* ctx = get_context_locked(info.model_hash, err);
+        if (!ctx) return false;
+        std::string dst_u8 = hpcm::wide_to_utf8(dst_path);
+        HpcmStats st = {};
+        int32_t rc = hpcm_decode_file(ctx, src_u8.c_str(), dst_u8.c_str(), &st);
+        if (rc != 0) { err = hpcm_last_error(); return false; }
+        return true;
+    }
+
+private:
+    HpcmContext* get_context_locked(uint64_t hash, std::string& err) {
         if (ctx_ && (hash == 0 || hpcm_model_hash(ctx_) == hash)) {
             return ctx_;
         }
@@ -136,19 +265,371 @@ public:
         return ctx_;
     }
 
-private:
+    std::mutex mtx_;
     HpcmDevice dev_pref_;
     ModelCatalog catalog_;
     HpcmContext* ctx_ = nullptr;
 };
 
+// ---------------- Rename-to-Convert Watcher ----------------
+
+bool is_skipped_dir_name(const std::wstring& lower_comp) {
+    if (lower_comp.empty() || lower_comp[0] == L'.') return true;
+    static const std::unordered_set<std::wstring> kSkip = {
+        L"appdata",
+        L"application data",
+        L"local settings",
+        L"node_modules",
+        L"__pycache__",
+        L"temp",
+        L"tmp",
+        L"$recycle.bin",
+        L"intelgraphicsprofiles",
+        L"contacts",
+        L"searches",
+        L"links",
+        L"saved games",
+    };
+    return kSkip.find(lower_comp) != kSkip.end();
+}
+
+bool is_decode_target_ext(const std::wstring& ext_lower) {
+    return ext_lower == L".png" || ext_lower == L".jpg" || ext_lower == L".jpeg" ||
+           ext_lower == L".bmp" || ext_lower == L".tif" || ext_lower == L".tiff";
+}
+
+// Fast zero-I/O path & extension filter run directly on the ReadDirectoryChangesW thread
+bool should_watch_candidate(const std::wstring& rel_path) {
+    if (rel_path.empty()) return false;
+    size_t start = 0;
+    std::wstring filename;
+    while (start < rel_path.size()) {
+        size_t sep = rel_path.find_first_of(L"\\/", start);
+        if (sep == std::wstring::npos) {
+            filename = rel_path.substr(start);
+            break;
+        }
+        std::wstring comp = to_lower_w(rel_path.substr(start, sep - start));
+        if (is_skipped_dir_name(comp)) return false;
+        start = sep + 1;
+    }
+    if (filename.empty() || filename[0] == L'.') return false;
+    if (filename.size() >= 2 && filename[0] == L'~' && filename[1] == L'$') return false;
+    std::wstring fn_lower = to_lower_w(filename);
+    if (fn_lower.find(L".hpcm_tmp_") != std::wstring::npos) return false;
+
+    size_t dot = fn_lower.find_last_of(L'.');
+    if (dot == std::wstring::npos) return false;
+    std::wstring ext = fn_lower.substr(dot);
+    return (ext == L".hpcm") || is_decode_target_ext(ext);
+}
+
+bool looks_like_standard_image(const uint8_t* m, DWORD n) {
+    if (n < 4) return false;
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (n >= 8 && m[0] == 0x89 && m[1] == 0x50 && m[2] == 0x4E && m[3] == 0x47 &&
+        m[4] == 0x0D && m[5] == 0x0A && m[6] == 0x1A && m[7] == 0x0A) return true;
+    // JPEG: FF D8 FF
+    if (m[0] == 0xFF && m[1] == 0xD8 && m[2] == 0xFF) return true;
+    // BMP: 'B' 'M'
+    if (m[0] == 'B' && m[1] == 'M') return true;
+    // GIF: 'G' 'I' 'F' '8'
+    if (m[0] == 'G' && m[1] == 'I' && m[2] == 'F' && m[3] == '8') return true;
+    // TIFF: II*\0 or MM\0*
+    if ((m[0] == 'I' && m[1] == 'I' && m[2] == 0x2A && m[3] == 0x00) ||
+        (m[0] == 'M' && m[1] == 'M' && m[2] == 0x00 && m[3] == 0x2A)) return true;
+    // WebP: RIFF....WEBP
+    if (n >= 12 && std::memcmp(m, "RIFF", 4) == 0 && std::memcmp(m + 8, "WEBP", 4) == 0) return true;
+    // HEIC / AVIF / ISOBMFF: ....ftyp
+    if (n >= 12 && std::memcmp(m + 4, "ftyp", 4) == 0) return true;
+    return false;
+}
+
+class RenameWatcher {
+public:
+    RenameWatcher(ServiceHost& host, std::atomic<int64_t>& last_active_ms, HANDLE stop_event)
+        : host_(host), last_active_ms_(last_active_ms), stop_event_(stop_event) {}
+
+    bool start(const std::wstring& root_dir) {
+        if (root_dir.empty()) return false;
+        root_dir_ = root_dir;
+        while (!root_dir_.empty() && (root_dir_.back() == L'\\' || root_dir_.back() == L'/')) {
+            root_dir_.pop_back();
+        }
+        dir_handle_ = CreateFileW(
+            root_dir_.c_str(),
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+            nullptr);
+        if (dir_handle_ == INVALID_HANDLE_VALUE) return false;
+
+        active_ = true;
+        worker_thread_ = std::thread([this]() { worker_loop(); });
+        watch_thread_  = std::thread([this]() { watch_loop(); });
+        return true;
+    }
+
+    void stop() {
+        if (!active_) return;
+        active_ = false;
+        if (dir_handle_ != INVALID_HANDLE_VALUE) {
+            CancelIoEx(dir_handle_, nullptr);
+        }
+        {
+            std::lock_guard<std::mutex> lk(q_mtx_);
+            stopping_ = true;
+        }
+        q_cv_.notify_all();
+        if (watch_thread_.joinable()) watch_thread_.join();
+        if (worker_thread_.joinable()) worker_thread_.join();
+        if (dir_handle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(dir_handle_);
+            dir_handle_ = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    bool is_active() const { return active_; }
+
+private:
+    void enqueue(const std::wstring& full_path) {
+        std::wstring key = to_lower_w(full_path);
+        std::lock_guard<std::mutex> lk(q_mtx_);
+        if (queued_set_.find(key) != queued_set_.end()) return;
+        queued_set_.insert(key);
+        queue_.push_back(full_path);
+        q_cv_.notify_one();
+    }
+
+    bool is_recent_self_write(const std::wstring& lower_path) {
+        std::lock_guard<std::mutex> lk(self_mtx_);
+        int64_t now = now_steady_ms();
+        // Prune stale entries (>5s)
+        for (auto it = self_writes_.begin(); it != self_writes_.end(); ) {
+            if (now - it->second > 5000) it = self_writes_.erase(it);
+            else ++it;
+        }
+        auto it = self_writes_.find(lower_path);
+        return (it != self_writes_.end() && (now - it->second) < 2500);
+    }
+
+    void mark_self_write(const std::wstring& lower_path) {
+        std::lock_guard<std::mutex> lk(self_mtx_);
+        self_writes_[lower_path] = now_steady_ms();
+    }
+
+    void watch_loop() {
+        std::vector<uint8_t> buf(64 * 1024);
+        HANDLE io_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE waits[2] = { stop_event_, io_ev };
+
+        while (WaitForSingleObject(stop_event_, 0) != WAIT_OBJECT_0) {
+            ResetEvent(io_ev);
+            OVERLAPPED ov = {};
+            ov.hEvent = io_ev;
+            DWORD bytes_ret = 0;
+            BOOL ok = ReadDirectoryChangesW(
+                dir_handle_,
+                buf.data(),
+                (DWORD)buf.size(),
+                TRUE, // watch subtree (%USERPROFILE%)
+                FILE_NOTIFY_CHANGE_FILE_NAME,
+                &bytes_ret,
+                &ov,
+                nullptr);
+            if (!ok) {
+                DWORD err = GetLastError();
+                if (err != ERROR_IO_PENDING) {
+                    if (WaitForSingleObject(stop_event_, 200) == WAIT_OBJECT_0) break;
+                    continue;
+                }
+            }
+
+            DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            if (wr == WAIT_OBJECT_0) {
+                CancelIoEx(dir_handle_, &ov);
+                break;
+            }
+            if (wr != WAIT_OBJECT_0 + 1) break;
+
+            if (!GetOverlappedResult(dir_handle_, &ov, &bytes_ret, FALSE)) {
+                if (WaitForSingleObject(stop_event_, 0) == WAIT_OBJECT_0) break;
+                continue;
+            }
+            if (bytes_ret == 0) continue; // buffer overflow — re-issue immediately
+
+            size_t offset = 0;
+            while (offset < bytes_ret) {
+                auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(buf.data() + offset);
+                if (info->Action == FILE_ACTION_RENAMED_NEW_NAME && info->FileNameLength > 0) {
+                    std::wstring rel(info->FileName, info->FileNameLength / sizeof(wchar_t));
+                    if (should_watch_candidate(rel)) {
+                        enqueue(root_dir_ + L"\\" + rel);
+                    }
+                }
+                if (info->NextEntryOffset == 0) break;
+                offset += info->NextEntryOffset;
+            }
+        }
+
+        CloseHandle(io_ev);
+    }
+
+    void worker_loop() {
+        while (true) {
+            std::wstring path;
+            {
+                std::unique_lock<std::mutex> lk(q_mtx_);
+                q_cv_.wait(lk, [&]() { return stopping_ || !queue_.empty(); });
+                if (stopping_) break;
+                path = std::move(queue_.front());
+                queue_.pop_front();
+                queued_set_.erase(to_lower_w(path));
+            }
+            process_path(path);
+        }
+    }
+
+    void process_path(const std::wstring& full_path) {
+        std::wstring lower_path = to_lower_w(full_path);
+        if (is_recent_self_write(lower_path)) return;
+
+        // Brief settle delay so Explorer / caller releases rename handles
+        if (WaitForSingleObject(stop_event_, 60) == WAIT_OBJECT_0) return;
+
+        DWORD attr = GetFileAttributesW(full_path.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) return;
+        if (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_OFFLINE)) return;
+
+        // Peek first 16 bytes with retry on sharing violation
+        uint8_t magic[16] = {};
+        DWORD rd = 0;
+        LARGE_INTEGER fsz = {};
+        HANDLE hf = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            hf = CreateFileW(full_path.c_str(), GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) break;
+            DWORD err = GetLastError();
+            if (err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) return;
+            if (WaitForSingleObject(stop_event_, 50) == WAIT_OBJECT_0) return;
+        }
+        if (hf == INVALID_HANDLE_VALUE) return;
+        GetFileSizeEx(hf, &fsz);
+        ReadFile(hf, magic, sizeof(magic), &rd, nullptr);
+        CloseHandle(hf);
+
+        if (fsz.QuadPart < 16 || fsz.QuadPart > (LONGLONG)(256LL * 1024 * 1024)) return;
+
+        bool is_hpcm = (rd >= 8 && std::memcmp(magic, hpcm::HPCMBIT2_MAGIC, 8) == 0);
+        fs::path p(full_path);
+        std::wstring ext = to_lower_w(p.extension().wstring());
+        uint64_t seq = ++tmp_seq_;
+        DWORD pid = GetCurrentProcessId();
+
+        if (ext == L".hpcm") {
+            // Rename-to-Encode: standard image renamed to *.hpcm
+            if (is_hpcm) return; // already HPCM!
+            if (!looks_like_standard_image(magic, rd)) return; // not an image!
+
+            fs::path tmp_path = p.parent_path() / (p.stem().wstring() + L".hpcm_tmp_" +
+                                std::to_wstring(pid) + L"_" + std::to_wstring(seq) + L".hpcm");
+            std::string err;
+            if (!host_.encode_file_to_path(full_path, tmp_path.wstring(), 160, err)) {
+                DeleteFileW(tmp_path.c_str());
+                return;
+            }
+            std::error_code ec;
+            auto out_sz = fs::file_size(tmp_path, ec);
+            if (ec || out_sz < sizeof(hpcm::HpcmV2Header)) {
+                DeleteFileW(tmp_path.c_str());
+                return;
+            }
+            mark_self_write(lower_path);
+            bool swapped = false;
+            for (int r = 0; r < 6; ++r) {
+                if (MoveFileExW(tmp_path.c_str(), full_path.c_str(),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                    swapped = true;
+                    break;
+                }
+                if (WaitForSingleObject(stop_event_, 80) == WAIT_OBJECT_0) break;
+            }
+            if (!swapped) {
+                DeleteFileW(tmp_path.c_str());
+                return;
+            }
+            last_active_ms_.store(now_steady_ms());
+            SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, full_path.c_str(), nullptr);
+        } else if (is_decode_target_ext(ext)) {
+            // Rename-to-Decode: real HPCMBIT2 file renamed to *.png/.jpg/.jpeg/.bmp/.tif/.tiff
+            if (!is_hpcm) return; // regular image rename — ignore!
+
+            fs::path tmp_path = p.parent_path() / (p.stem().wstring() + L".hpcm_tmp_" +
+                                std::to_wstring(pid) + L"_" + std::to_wstring(seq) + ext);
+            std::string err;
+            if (!host_.decode_file_to_image(full_path, tmp_path.wstring(), err)) {
+                DeleteFileW(tmp_path.c_str());
+                return;
+            }
+            std::error_code ec;
+            auto out_sz = fs::file_size(tmp_path, ec);
+            if (ec || out_sz < 16) {
+                DeleteFileW(tmp_path.c_str());
+                return;
+            }
+            mark_self_write(lower_path);
+            bool swapped = false;
+            for (int r = 0; r < 6; ++r) {
+                if (MoveFileExW(tmp_path.c_str(), full_path.c_str(),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                    swapped = true;
+                    break;
+                }
+                if (WaitForSingleObject(stop_event_, 80) == WAIT_OBJECT_0) break;
+            }
+            if (!swapped) {
+                DeleteFileW(tmp_path.c_str());
+                return;
+            }
+            last_active_ms_.store(now_steady_ms());
+            SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, full_path.c_str(), nullptr);
+        }
+    }
+
+    ServiceHost& host_;
+    std::atomic<int64_t>& last_active_ms_;
+    HANDLE stop_event_ = nullptr;
+    HANDLE dir_handle_ = INVALID_HANDLE_VALUE;
+    std::wstring root_dir_;
+    bool active_ = false;
+    std::atomic<uint64_t> tmp_seq_{0};
+
+    std::thread watch_thread_;
+    std::thread worker_thread_;
+
+    std::mutex q_mtx_;
+    std::condition_variable q_cv_;
+    std::deque<std::wstring> queue_;
+    std::unordered_set<std::wstring> queued_set_;
+    bool stopping_ = false;
+
+    std::mutex self_mtx_;
+    std::unordered_map<std::wstring, int64_t> self_writes_;
+};
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-    // Parse simple args: --idle-timeout <sec> --device <auto|gpu|cpu> --models-dir <dir>
+    // Parse args: --idle-timeout <sec> --device <auto|gpu|cpu> --models-dir <dir> --lazy --watch --no-watch
     int idle_timeout_sec = 300;
     HpcmDevice dev_pref = HPCM_DEVICE_AUTO;
     std::vector<std::wstring> extra_dirs;
+    bool lazy_start = false;
+    int watch_override = -1; // -1 = use registry (default ON), 0 = off, 1 = on
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -163,6 +644,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             else dev_pref = HPCM_DEVICE_AUTO;
         } else if (a == L"--models-dir" && i + 1 < argc) {
             extra_dirs.push_back(argv[++i]);
+        } else if (a == L"--lazy") {
+            lazy_start = true;
+        } else if (a == L"--watch") {
+            watch_override = 1;
+        } else if (a == L"--no-watch") {
+            watch_override = 0;
         }
     }
     if (argv) LocalFree(argv);
@@ -176,15 +663,23 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     hpcm_ipc::AppContainerSecurity sec;
     ServiceHost host(dev_pref, extra_dirs);
-    // Warm up default model immediately on startup if present
-    {
-        std::string ignore;
-        host.get_context(0, ignore);
+    if (!lazy_start) {
+        host.warm_default();
+    }
+
+    HANDLE hStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::atomic<int64_t> last_active_ms(now_steady_ms());
+
+    bool want_watch = (watch_override >= 0) ? (watch_override != 0) : read_watch_enabled_registry(true);
+    RenameWatcher watcher(host, last_active_ms, hStopEvent);
+    bool watch_active = false;
+    if (want_watch) {
+        std::wstring profile_dir = get_user_profile_dir();
+        watch_active = watcher.start(profile_dir);
     }
 
     uint64_t shm_seq = 0;
     DWORD pid = GetCurrentProcessId();
-    auto last_active = std::chrono::steady_clock::now();
     bool running = true;
 
     while (running) {
@@ -212,12 +707,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                     DWORD wr = WaitForSingleObject(ov.hEvent, 1000);
                     if (wr == WAIT_OBJECT_0) { connected = TRUE; break; }
                     if (idle_timeout_sec > 0) {
-                        auto idle = std::chrono::duration_cast<std::chrono::seconds>(
-                            std::chrono::steady_clock::now() - last_active).count();
-                        if (idle >= idle_timeout_sec) {
-                            CancelIo(hPipe);
-                            running = false;
-                            break;
+                        int64_t idle_sec = (now_steady_ms() - last_active_ms.load()) / 1000;
+                        if (idle_sec >= idle_timeout_sec) {
+                            if (watch_active) {
+                                // Free 100% GPU VRAM & model weights while keeping the lightweight rename watcher alive!
+                                host.unload_if_loaded();
+                            } else {
+                                CancelIo(hPipe);
+                                running = false;
+                                break;
+                            }
                         }
                     }
                 }
@@ -232,8 +731,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             break;
         }
 
-        // Switch handle back to synchronous blocking I/O? No, overlapped handle needs sync helper —
-        // actually create a second non-overlapped pipe? No, simple sync helper with OVERLAPPED works cleanly!
         auto read_ov = [&](void* buf, size_t n) -> bool {
             uint8_t* p = (uint8_t*)buf;
             HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -273,7 +770,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             return true;
         };
 
-        last_active = std::chrono::steady_clock::now();
         hpcm_ipc::IpcReqHeader req = {};
         if (read_ov(&req, sizeof(req)) && req.magic == hpcm_ipc::IPC_MAGIC) {
             hpcm_ipc::IpcRespHeader resp = {};
@@ -284,89 +780,77 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 write_ov(&resp, sizeof(resp));
                 running = false;
             } else if (req.cmd == hpcm_ipc::CMD_PING) {
-                std::string err;
-                HpcmContext* ctx = host.get_context(req.model_hash, err);
-                resp.status = ctx ? 0 : -1;
-                if (ctx) {
-                    resp.used_gpu = hpcm_is_gpu(ctx);
-                    std::strncpy(resp.device_name, hpcm_device_name(ctx), sizeof(resp.device_name) - 1);
-                }
+                bool peek_only = (req.flags & 1u) != 0;
+                bool ok = host.ping(req.model_hash, peek_only, watch_active, resp.used_gpu, resp.device_name, sizeof(resp.device_name));
+                resp.status = ok ? 0 : -1;
+                if (!peek_only && ok) last_active_ms.store(now_steady_ms());
                 write_ov(&resp, sizeof(resp));
             } else if (req.cmd == hpcm_ipc::CMD_DECODE && req.payload_len > 0 && req.payload_len <= 128u * 1024 * 1024) {
+                last_active_ms.store(now_steady_ms());
                 std::vector<uint8_t> blob(req.payload_len);
                 if (read_ov(blob.data(), blob.size())) {
-                    HpcmFileInfo info = {};
-                    uint64_t target_hash = req.model_hash;
-                    if (hpcm_probe_memory(blob.data(), blob.size(), &info) == 0 && info.model_hash != 0) {
-                        target_hash = info.model_hash;
-                    }
+                    uint8_t* pix = nullptr; uint32_t w = 0, h = 0;
+                    HpcmStats st = {};
                     std::string err;
-                    HpcmContext* ctx = host.get_context(target_hash, err);
-                    if (!ctx) {
-                        resp.status = -1;
+                    int32_t rc = host.decode_memory(blob.data(), blob.size(), req.model_hash, (req.flags & 1u) ? 1 : 0, &pix, &w, &h, &st, err);
+                    if (rc != 0 || !pix) {
+                        resp.status = (rc != 0) ? rc : -1;
                         resp.payload_len = (uint32_t)err.size();
                         write_ov(&resp, sizeof(resp));
-                        write_ov(err.data(), err.size());
+                        if (!err.empty()) write_ov(err.data(), err.size());
                     } else {
-                        uint8_t* pix = nullptr; uint32_t w = 0, h = 0;
-                        HpcmStats st = {};
-                        int32_t rc = hpcm_decode_memory(ctx, blob.data(), blob.size(), (req.flags & 1u) ? 1 : 0, &pix, &w, &h, &st);
-                        if (rc != 0) {
-                            std::string e = hpcm_last_error();
-                            resp.status = rc;
-                            resp.payload_len = (uint32_t)e.size();
-                            write_ov(&resp, sizeof(resp));
-                            write_ov(e.data(), e.size());
-                        } else {
-                            size_t nbytes = (size_t)w * h * 4;
-                            char shm_name[64];
-                            std::snprintf(shm_name, sizeof(shm_name), "Local\\HPCMShm_%lu_%llu", (unsigned long)pid, (unsigned long long)(++shm_seq));
-                            wchar_t wshm[64] = {};
-                            MultiByteToWideChar(CP_UTF8, 0, shm_name, -1, wshm, 64);
+                        size_t nbytes = (size_t)w * h * 4;
+                        char shm_name[64];
+                        std::snprintf(shm_name, sizeof(shm_name), "Local\\HPCMShm_%lu_%llu", (unsigned long)pid, (unsigned long long)(++shm_seq));
+                        wchar_t wshm[64] = {};
+                        MultiByteToWideChar(CP_UTF8, 0, shm_name, -1, wshm, 64);
 
-                            HANDLE hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, sec.ptr(), PAGE_READWRITE, 0, (DWORD)nbytes, wshm);
-                            if (hMap) {
-                                void* view = MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, nbytes);
-                                if (view) {
-                                    std::memcpy(view, pix, nbytes);
-                                    UnmapViewOfFile(view);
-                                    resp.status = 0;
-                                    resp.width = w;
-                                    resp.height = h;
-                                    resp.shm_bytes = (uint32_t)nbytes;
-                                    resp.elapsed_ms = st.elapsed_ms;
-                                    resp.used_gpu = st.used_gpu;
-                                    std::strncpy(resp.shm_name, shm_name, sizeof(resp.shm_name) - 1);
-                                    std::strncpy(resp.device_name, st.device_name, sizeof(resp.device_name) - 1);
-                                    write_ov(&resp, sizeof(resp));
-                                    uint8_t ack = 0;
-                                    read_ov(&ack, 1); // wait for client to copy out of shared memory
-                                }
-                                CloseHandle(hMap);
-                            } else {
+                        HANDLE hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, sec.ptr(), PAGE_READWRITE, 0, (DWORD)nbytes, wshm);
+                        if (hMap) {
+                            void* view = MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, nbytes);
+                            if (view) {
+                                std::memcpy(view, pix, nbytes);
+                                UnmapViewOfFile(view);
                                 resp.status = 0;
                                 resp.width = w;
                                 resp.height = h;
-                                resp.payload_len = (uint32_t)nbytes;
+                                resp.shm_bytes = (uint32_t)nbytes;
                                 resp.elapsed_ms = st.elapsed_ms;
                                 resp.used_gpu = st.used_gpu;
+                                std::strncpy(resp.shm_name, shm_name, sizeof(resp.shm_name) - 1);
                                 std::strncpy(resp.device_name, st.device_name, sizeof(resp.device_name) - 1);
                                 write_ov(&resp, sizeof(resp));
-                                write_ov(pix, nbytes);
+                                uint8_t ack = 0;
+                                read_ov(&ack, 1);
                             }
-                            hpcm_free(pix);
+                            CloseHandle(hMap);
+                        } else {
+                            resp.status = 0;
+                            resp.width = w;
+                            resp.height = h;
+                            resp.payload_len = (uint32_t)nbytes;
+                            resp.elapsed_ms = st.elapsed_ms;
+                            resp.used_gpu = st.used_gpu;
+                            std::strncpy(resp.device_name, st.device_name, sizeof(resp.device_name) - 1);
+                            write_ov(&resp, sizeof(resp));
+                            write_ov(pix, nbytes);
                         }
+                        hpcm_free(pix);
                     }
                 }
+                last_active_ms.store(now_steady_ms());
             }
         }
 
         FlushFileBuffers(hPipe);
         DisconnectNamedPipe(hPipe);
         CloseHandle(hPipe);
-        last_active = std::chrono::steady_clock::now();
     }
 
+    SetEvent(hStopEvent);
+    watcher.stop();
+    host.unload_if_loaded();
+    CloseHandle(hStopEvent);
     CloseHandle(hMutex);
     return 0;
 }

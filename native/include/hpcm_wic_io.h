@@ -68,7 +68,7 @@ inline bool wic_load_rgb8(const std::string& path, std::vector<uint8_t>& rgb, ui
     return true;
 }
 
-inline bool wic_save_png_rgba(const std::string& path, const uint8_t* pixels, uint32_t w, uint32_t h, bool is_bgra, std::string& err) {
+inline bool wic_save_image_rgba(const std::string& path, const uint8_t* pixels, uint32_t w, uint32_t h, bool is_bgra, std::string& err) {
     using Microsoft::WRL::ComPtr;
     ScopedComInit com;
     ComPtr<IWICImagingFactory> fac;
@@ -80,29 +80,48 @@ inline bool wic_save_png_rgba(const std::string& path, const uint8_t* pixels, ui
     if (FAILED(hr)) { err = "CreateStream failed"; return false; }
 
     std::wstring wpath = utf8_to_wide(path);
+    // Pick WIC container format from output file extension (.png, .jpg/.jpeg, .bmp, .tif/.tiff)
+    GUID fmt = GUID_ContainerFormatPng;
+    bool is_jpeg = false;
+    size_t dot = wpath.find_last_of(L'.');
+    if (dot != std::wstring::npos) {
+        std::wstring ext = wpath.substr(dot);
+        for (auto& c : ext) c = (wchar_t)towlower(c);
+        if (ext == L".jpg" || ext == L".jpeg" || ext == L".jfif") { fmt = GUID_ContainerFormatJpeg; is_jpeg = true; }
+        else if (ext == L".bmp") { fmt = GUID_ContainerFormatBmp; }
+        else if (ext == L".tif" || ext == L".tiff") { fmt = GUID_ContainerFormatTiff; }
+    }
+
     hr = stream->InitializeFromFilename(wpath.c_str(), GENERIC_WRITE);
-    if (FAILED(hr)) { err = "Failed to open output PNG for writing: " + path; return false; }
+    if (FAILED(hr)) { err = "Failed to open output image for writing: " + path; return false; }
 
     ComPtr<IWICBitmapEncoder> enc;
-    hr = fac->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc);
-    if (FAILED(hr)) { err = "CreateEncoder(PNG) failed"; return false; }
+    hr = fac->CreateEncoder(fmt, nullptr, &enc);
+    if (FAILED(hr)) { err = "CreateEncoder failed"; return false; }
     hr = enc->Initialize(stream.Get(), WICBitmapEncoderNoCache);
     if (FAILED(hr)) { err = "Encoder initialize failed"; return false; }
 
     ComPtr<IWICBitmapFrameEncode> frame;
-    hr = enc->CreateNewFrame(&frame, nullptr);
+    ComPtr<IPropertyBag2> props;
+    hr = enc->CreateNewFrame(&frame, is_jpeg ? props.GetAddressOf() : nullptr);
     if (FAILED(hr)) { err = "CreateNewFrame failed"; return false; }
-    hr = frame->Initialize(nullptr);
+    if (is_jpeg && props) {
+        PROPBAG2 opt = {};
+        opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+        VARIANT var; VariantInit(&var); var.vt = VT_R4; var.fltVal = 0.95f;
+        props->Write(1, &opt, &var);
+        hr = frame->Initialize(props.Get());
+    } else {
+        hr = frame->Initialize(nullptr);
+    }
     if (FAILED(hr)) { err = "Frame initialize failed"; return false; }
     hr = frame->SetSize(w, h);
     if (FAILED(hr)) { err = "Frame SetSize failed"; return false; }
 
-    WICPixelFormatGUID pf = is_bgra ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat32bppRGBA;
     WICPixelFormatGUID target = GUID_WICPixelFormat24bppBGR;
     hr = frame->SetPixelFormat(&target);
     if (FAILED(hr)) { err = "Frame SetPixelFormat failed"; return false; }
 
-    // Convert RGBA/BGRA -> BGR24 (smaller PNG, no wasted alpha channel)
     std::vector<uint8_t> bgr((size_t)w * h * 3);
     for (size_t i = 0, n = (size_t)w * h; i < n; ++i) {
         if (is_bgra) {
@@ -122,6 +141,10 @@ inline bool wic_save_png_rgba(const std::string& path, const uint8_t* pixels, ui
     hr = enc->Commit();
     if (FAILED(hr)) { err = "Encoder Commit failed"; return false; }
     return true;
+}
+
+inline bool wic_save_png_rgba(const std::string& path, const uint8_t* pixels, uint32_t w, uint32_t h, bool is_bgra, std::string& err) {
+    return wic_save_image_rgba(path, pixels, w, h, is_bgra, err);
 }
 
 // Create a tiny (~1.5-3 KB) JPEG preview thumbnail from RGB8 for instant Explorer folders

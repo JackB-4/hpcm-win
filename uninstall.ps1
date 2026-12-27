@@ -94,7 +94,9 @@ foreach ($k in $regKeys) {
         Remove-Item -Recurse -Force $k -ErrorAction SilentlyContinue
     }
 }
-Write-Ok "Removed WIC, file associations, context menus & Installed Apps entries"
+# Remove Windows login auto-start entry for rename-to-convert watcher
+Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "HPCMService" -ErrorAction SilentlyContinue
+Write-Ok "Removed WIC, file associations, context menus, startup watcher & Installed Apps entries"
 
 # 4. Remove from User PATH & notify Windows Shell / Explorer
 Write-Step "Cleaning User PATH & refreshing Windows Shell..."
@@ -119,11 +121,15 @@ public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFil
 } catch {}
 Write-Ok "Cleaned User PATH & notified Explorer"
 
-# 5. Remove Start Menu shortcut
+# 5. Remove Start Menu shortcut & temporary Photos preview cache
 $lnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\HPCM.lnk"
 if (Test-Path $lnk) {
     Remove-Item -Force $lnk -ErrorAction SilentlyContinue
     Write-Ok "Removed Start Menu shortcut"
+}
+$viewCache = Join-Path ([System.IO.Path]::GetTempPath()) "hpcm_view"
+if (Test-Path $viewCache) {
+    Remove-Item -Recurse -Force $viewCache -ErrorAction SilentlyContinue
 }
 
 # 6. Remove installed files (gracefully relocate any Explorer-locked hpcm_wic.dll so %LOCALAPPDATA%\HPCM deletes cleanly!)

@@ -1,6 +1,7 @@
-// hpcm_gui.exe - Ultra-lightweight (~120 KB) native Win32 GUI for HPCM v2
+// hpcm_gui.exe - Ultra-lightweight (~130 KB) native Win32 GUI & silent Windows Photos launcher for HPCM v2
 // Zero Python, zero Electron, zero runtime bloat. Supports drag-and-drop, GPU/CPU selection,
-// instant encode/decode, embedded preview thumbnails, and one-click OTA updates!
+// instant encode/decode, embedded preview thumbnails, silent Windows Photos opening (--open-photos),
+// one-click OTA updates, and clean uninstall.
 #define NOMINMAX
 #define UNICODE
 #define _UNICODE
@@ -12,8 +13,12 @@
 
 #include "../include/hpcm_capi.h"
 #include "../include/hpcm_format.h"
+#include "../include/hpcm_ipc.h"
 #include "../include/hpcm_wic_io.h"
 
+#include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <thread>
@@ -25,10 +30,15 @@
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "advapi32.lib")
 
 namespace fs = std::filesystem;
 
 namespace {
+
+static constexpr const wchar_t* PHOTOS_PROGID = L"AppX43hnxtbyyps62jhe9sqpdzxn1790zetc";
 
 enum ControlIds : int {
     ID_EDIT_INPUT    = 101,
@@ -71,6 +81,177 @@ std::wstring get_local_appdata_hpcm() {
         return s;
     }
     return L"";
+}
+
+std::string find_model_for_hash(uint64_t required_hash) {
+    std::vector<fs::path> dirs = {
+        fs::path(get_local_appdata_hpcm()) / L"models",
+        fs::path(get_exe_dir()) / L"models",
+        fs::path(get_exe_dir()),
+    };
+    std::string fallback;
+    int best_rank = -1;
+    for (const auto& d : dirs) {
+        std::error_code ec;
+        if (d.empty() || !fs::exists(d, ec)) continue;
+        for (auto& ent : fs::directory_iterator(d, ec)) {
+            if (!ent.is_regular_file(ec)) continue;
+            auto ext = ent.path().extension().wstring();
+            for (auto& c : ext) c = (wchar_t)towlower(c);
+            if (ext != L".hpcmq") continue;
+            HANDLE hf = CreateFileW(ent.path().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf == INVALID_HANDLE_VALUE) continue;
+            hpcm::HpcmqHeader hdr = {};
+            DWORD rd = 0;
+            ReadFile(hf, &hdr, sizeof(hdr), &rd, nullptr);
+            CloseHandle(hf);
+            if (rd == sizeof(hdr) && std::memcmp(hdr.magic, hpcm::HPCMQ_MAGIC, 8) == 0) {
+                std::string u8 = hpcm::wide_to_utf8(ent.path().wstring());
+                if (required_hash != 0 && hdr.model_hash == required_hash) return u8;
+                std::wstring stem = ent.path().stem().wstring();
+                for (auto& c : stem) c = (wchar_t)towlower(c);
+                int rank = 1;
+                if (stem.find(L"hpcm-v2") != std::wstring::npos) rank = 3;
+                else if (stem.find(L"general") != std::wstring::npos) rank = 2;
+                if (rank > best_rank) { best_rank = rank; fallback = u8; }
+            }
+        }
+    }
+    return fallback;
+}
+
+void start_service_bg() {
+    fs::path svc = fs::path(get_exe_dir()) / L"hpcm_svc.exe";
+    if (!fs::exists(svc)) svc = fs::path(get_local_appdata_hpcm()) / L"bin" / L"hpcm_svc.exe";
+    if (!fs::exists(svc)) return;
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    std::wstring cmd = L"\"" + svc.wstring() + L"\" --idle-timeout 300";
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+// Launch image specifically in Microsoft Windows Photos (falls back cleanly to default viewer if Photos is absent)
+bool launch_in_windows_photos(const fs::path& img_path) {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool launched = false;
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, PHOTOS_PROGID, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        RegCloseKey(hk);
+        SHELLEXECUTEINFOW sei = {};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_CLASSNAME | SEE_MASK_FLAG_NO_UI;
+        sei.lpVerb = L"open";
+        sei.lpFile = img_path.c_str();
+        sei.lpClass = PHOTOS_PROGID;
+        sei.nShow = SW_SHOWNORMAL;
+        launched = (ShellExecuteExW(&sei) != FALSE);
+    }
+    if (!launched) {
+        HINSTANCE r = ShellExecuteW(nullptr, L"open", img_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        launched = ((INT_PTR)r > 32);
+    }
+    if (SUCCEEDED(hr)) CoUninitialize();
+    return launched;
+}
+
+uint64_t fnv1a_64(const void* data, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
+    fs::path p(hpcm_wpath);
+    std::error_code ec;
+    if (!fs::exists(p, ec)) {
+        MessageBoxW(nullptr, (L"File not found:\n" + hpcm_wpath).c_str(), L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+
+    // Read .hpcm file bytes
+    std::vector<uint8_t> blob;
+    HANDLE hf = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
+        MessageBoxW(nullptr, (L"Cannot open file:\n" + hpcm_wpath).c_str(), L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+    LARGE_INTEGER sz = {};
+    GetFileSizeEx(hf, &sz);
+    blob.resize((size_t)sz.QuadPart);
+    DWORD rd = 0;
+    BOOL rok = ReadFile(hf, blob.data(), (DWORD)blob.size(), &rd, nullptr);
+    CloseHandle(hf);
+    if (!rok || rd != blob.size() || blob.size() < 16) {
+        MessageBoxW(nullptr, L"Invalid or unreadable .hpcm file.", L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+
+    // Decode via warm background service first (~25-30ms on GPU), falling back in-proc if cold
+    std::vector<uint8_t> bgra;
+    uint32_t w = 0, h = 0;
+    bool ok = hpcm_ipc::client_decode_via_service(blob.data(), blob.size(), true, bgra, w, h);
+    if (!ok) {
+        start_service_bg();
+        HpcmFileInfo info = {};
+        if (hpcm_probe_memory(blob.data(), blob.size(), &info) != 0) {
+            MessageBoxW(nullptr, hpcm::utf8_to_wide(hpcm_last_error()).c_str(), L"HPCM", MB_ICONERROR);
+            return 1;
+        }
+        std::string mp = find_model_for_hash(info.model_hash);
+        if (mp.empty()) {
+            MessageBoxW(nullptr, L"No matching .hpcmq model found in %LOCALAPPDATA%\\HPCM\\models.", L"HPCM", MB_ICONWARNING);
+            return 1;
+        }
+        HpcmContext* ctx = hpcm_create(mp.c_str(), HPCM_DEVICE_AUTO, 0);
+        if (ctx) {
+            uint8_t* pix = nullptr;
+            if (hpcm_decode_memory(ctx, blob.data(), blob.size(), 1, &pix, &w, &h, nullptr) == 0 && pix) {
+                bgra.assign(pix, pix + (size_t)w * h * 4);
+                hpcm_free(pix);
+                ok = true;
+            }
+            hpcm_destroy(ctx);
+        }
+    }
+    if (!ok) {
+        MessageBoxW(nullptr, L"Failed to decode .hpcm image.", L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+
+    // Save decoded PNG into %TEMP%\hpcm_view\ and prune previews older than 24h
+    fs::path view_dir = fs::temp_directory_path(ec) / L"hpcm_view";
+    fs::create_directories(view_dir, ec);
+    {
+        auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(24);
+        for (auto& ent : fs::directory_iterator(view_dir, ec)) {
+            if (!ent.is_regular_file(ec)) continue;
+            auto ft = ent.last_write_time(ec);
+            if (!ec && ft < cutoff) fs::remove(ent.path(), ec);
+        }
+    }
+
+    std::wstring hash_key = p.wstring() + L"|" + std::to_wstring(blob.size());
+    uint64_t h64 = fnv1a_64(hash_key.data(), hash_key.size() * sizeof(wchar_t));
+    wchar_t hex[20];
+    swprintf_s(hex, L"%08llx", (unsigned long long)(h64 & 0xFFFFFFFFULL));
+    fs::path out_png = view_dir / (p.stem().wstring() + L"_" + hex + L".png");
+
+    std::string werr;
+    if (!hpcm::wic_save_png_rgba(hpcm::wide_to_utf8(out_png.wstring()), bgra.data(), w, h, true, werr)) {
+        MessageBoxW(nullptr, hpcm::utf8_to_wide(werr).c_str(), L"HPCM", MB_ICONERROR);
+        return 1;
+    }
+
+    launch_in_windows_photos(out_png);
+    return 0;
 }
 
 void post_log(const std::wstring& msg) {
@@ -227,7 +408,7 @@ void run_decode(bool open_after) {
             swprintf_s(msg, L"Decoded %ux%u in %.1f ms (%S) -> %s",
                        st.width, st.height, st.elapsed_ms, st.device_name, out_p.filename().c_str());
             post_log(msg);
-            if (open_after) ShellExecuteW(nullptr, L"open", out_p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (open_after) launch_in_windows_photos(out_p);
         }
         PostMessageW(g_hwnd, WM_APP_DONE, 0, 0);
     }).detach();
@@ -245,7 +426,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return c;
         };
 
-        mk(L"STATIC", L"HPCM v2.2  —  Neural Image Codec (CUDA / D3D12 GPU + Multi-ISA CPU)", 0, 16, 12, 600, 28, 0, true);
+        mk(L"STATIC", L"HPCM v2.3  —  Neural Image Codec (CUDA / D3D12 GPU + Multi-ISA CPU)", 0, 16, 12, 600, 28, 0, true);
         mk(L"STATIC", L"Input image or .hpcm (drag & drop supported):", 0, 16, 50, 360, 20, 0);
         g_edIn = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 16, 72, 500, 26, ID_EDIT_INPUT);
         mk(L"BUTTON", L"Browse...", BS_PUSHBUTTON, 526, 71, 90, 28, ID_BTN_BROWSE_IN);
@@ -271,11 +452,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         mk(L"BUTTON", L"Uninstall...",    BS_PUSHBUTTON,    516, 180, 100, 34, ID_BTN_UNINSTALL);
 
         g_edLog = mk(L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 16, 226, 600, 175, ID_EDIT_LOG);
-        g_status = mk(L"STATIC", L"Ready. Windows Photos & File Explorer open .hpcm natively.", 0, 16, 410, 600, 22, ID_STATUS);
+        g_status = mk(L"STATIC", L"Ready. Rename image.png <-> image.hpcm or double-click to open in Windows Photos.", 0, 16, 410, 600, 22, ID_STATUS);
 
         DragAcceptFiles(hwnd, TRUE);
         scan_models();
-        append_log(L"HPCM v2.2.0 ready. Drop any PNG/JPG/WebP or .hpcm file onto this window.");
+        append_log(L"HPCM v2.3.0 ready. Drop any PNG/JPG/WebP or .hpcm file, or rename files directly in Explorer.");
         return 0;
     }
     case WM_DROPFILES: {
@@ -365,7 +546,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nShow) {
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
+    // Handle silent Windows Photos double-click launcher BEFORE creating any UI window (zero flash!)
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::wstring init_file;
+    if (argv) {
+        if (argc >= 3 && std::wstring(argv[1]) == L"--open-photos") {
+            std::wstring target = argv[2];
+            LocalFree(argv);
+            return open_hpcm_in_photos_silent(target);
+        }
+        if (argc >= 2) {
+            init_file = argv[1];
+        }
+        LocalFree(argv);
+    }
+
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     INITCOMMONCONTROLSEX ic = {sizeof(ic), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&ic);
@@ -380,14 +577,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nShow) {
     RegisterClassExW(&wc);
 
     g_hwnd = CreateWindowExW(
-        0, L"HPCMGuiWindow", L"HPCM v2.2 — Neural Image Codec",
+        0, L"HPCMGuiWindow", L"HPCM v2.3 — Neural Image Codec",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 650, 480, nullptr, nullptr, hInst, nullptr);
 
-    if (cmdLine && *cmdLine) {
-        std::wstring arg = cmdLine;
-        if (arg.size() >= 2 && arg.front() == L'"' && arg.back() == L'"') arg = arg.substr(1, arg.size() - 2);
-        if (fs::exists(arg)) SetWindowTextW(g_edIn, arg.c_str());
+    if (!init_file.empty() && fs::exists(init_file)) {
+        SetWindowTextW(g_edIn, init_file.c_str());
     }
 
     ShowWindow(g_hwnd, nShow);

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    HPCM v2.2 One-Line Installer & Over-The-Air (OTA) Updater for Windows 10/11.
+    HPCM v2.3 One-Line Installer & Over-The-Air (OTA) Updater for Windows 10/11.
 .DESCRIPTION
     Run once to install; run again anytime to update in-place over the air (preserving custom models & settings).
     One-liner:
@@ -11,6 +11,8 @@ param(
     [switch]$Force,
     [switch]$SkipModel,
     [switch]$NoMsix,
+    [switch]$NoWatch,
+    [switch]$NonInteractive,
     [string]$LocalBuildDir = "",
     [string]$Version = "latest"
 )
@@ -28,19 +30,31 @@ function Write-Step([string]$Msg) { Write-Host "==> $Msg" -ForegroundColor Cyan 
 function Write-Ok([string]$Msg)   { Write-Host "  [OK] $Msg" -ForegroundColor Green }
 function Write-Warn([string]$Msg) { Write-Host "  [!] $Msg" -ForegroundColor Yellow }
 
-function Broadcast-EnvChange {
+function Test-DeveloperModeEnabled {
+    try {
+        $val = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name "AllowDevelopmentWithoutDevLicense" -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
+        return ($val -eq 1)
+    } catch {
+        return $false
+    }
+}
+
+function Broadcast-ShellAndEnvChange {
     try {
         Add-Type -Namespace HpcmWin32 -Name NativeNotify -MemberDefinition @"
 [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError=true, CharSet=System.Runtime.InteropServices.CharSet.Auto)]
 public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);
+[System.Runtime.InteropServices.DllImport("shell32.dll")]
+public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);
 "@ -ErrorAction SilentlyContinue | Out-Null
         $res = [System.UIntPtr]::Zero
         [HpcmWin32.NativeNotify]::SendMessageTimeout([System.IntPtr]0xFFFF, 0x001A, [System.UIntPtr]::Zero, "Environment", 0x0002, 2000, [ref]$res) | Out-Null
+        [HpcmWin32.NativeNotify]::SHChangeNotify(0x08000000, 0x0000, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
     } catch {}
 }
 
 Write-Host ""
-Write-Host "  HPCM v2.2 - Native GPU (CUDA PTX / D3D12 SM6.4) & Multi-ISA CPU Neural Image Codec" -ForegroundColor White
+Write-Host "  HPCM v2.3 - Native GPU (CUDA PTX / D3D12 SM6.4) & Multi-ISA CPU Neural Image Codec" -ForegroundColor White
 Write-Host "  Install / Over-The-Air Updater" -ForegroundColor DarkGray
 Write-Host ""
 
@@ -61,7 +75,7 @@ $localZip = ""
 
 if ($LocalBuildDir) {
     $LocalBuildDir = (Resolve-Path $LocalBuildDir).Path
-    $targetTag = "v2.2.0-local"
+    $targetTag = "v2.3.0-local"
     $localZip = Join-Path $LocalBuildDir "hpcm-win-x64.zip"
     if (-not (Test-Path $localZip)) { throw "Local release zip not found: $localZip" }
     Write-Step "Installing from local build: $LocalBuildDir"
@@ -72,7 +86,7 @@ if ($LocalBuildDir) {
     } else {
         "https://api.github.com/repos/$Repo/releases/tags/$Version"
     }
-    $headers = @{ "User-Agent" = "HPCM-Installer/2.2"; "Accept" = "application/vnd.github+json" }
+    $headers = @{ "User-Agent" = "HPCM-Installer/2.3"; "Accept" = "application/vnd.github+json" }
     $rel = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 30
     $targetTag = [string]$rel.tag_name
     $zipAsset = $rel.assets | Where-Object { $_.name -eq "hpcm-win-x64.zip" } | Select-Object -First 1
@@ -91,7 +105,7 @@ if ($LocalBuildDir) {
 $needBinaryInstall = $true
 if ($isUpdate -and ($installedVer -eq $targetTag) -and (-not $Force)) {
     Write-Ok "HPCM is already up to date ($installedVer)."
-    Write-Step "Verifying Windows WIC, Explorer & model setup..."
+    Write-Step "Verifying Windows Photos, WIC, Explorer, rename-watcher & model setup..."
     $needBinaryInstall = $false
 } elseif ($isUpdate) {
     Write-Step "Updating HPCM: $installedVer -> $targetTag (custom models & settings preserved)"
@@ -161,7 +175,7 @@ if (-not (Test-Path $UninstPath)) {
     }
 }
 
-# Download default quantized model (HPCM-v2.hpcmq) if not installed yet (also upgrades v2.1 installs smoothly!)
+# Download default quantized model (HPCM-v2.hpcmq) if not installed yet
 $dstDefaultModel = Join-Path $ModelsDir $modelFileName
 if (-not $SkipModel -and (-not (Test-Path $dstDefaultModel))) {
     if ($LocalBuildDir) {
@@ -202,11 +216,13 @@ try {
     Write-Warn "Could not update ACLs (non-fatal): $_"
 }
 
-# Store ModelsDir in HKCU\Software\HPCM so hpcm_wic.dll always finds models even from MSIX sandbox
+# Store configuration in HKCU\Software\HPCM
 New-Item -Path "HKCU:\Software\HPCM" -Force | Out-Null
-Set-ItemProperty -Path "HKCU:\Software\HPCM" -Name "ModelsDir" -Value $ModelsDir
-Set-ItemProperty -Path "HKCU:\Software\HPCM" -Name "InstallDir" -Value $InstallRoot
-Set-ItemProperty -Path "HKCU:\Software\HPCM" -Name "Version" -Value $targetTag
+Set-ItemProperty -Path "HKCU:\Software\HPCM" -Name "ModelsDir"    -Value $ModelsDir
+Set-ItemProperty -Path "HKCU:\Software\HPCM" -Name "InstallDir"   -Value $InstallRoot
+Set-ItemProperty -Path "HKCU:\Software\HPCM" -Name "Version"      -Value $targetTag
+$watchVal = if ($NoWatch) { 0 } else { 1 }
+Set-ItemProperty -Path "HKCU:\Software\HPCM" -Name "WatchEnabled" -Type DWord -Value $watchVal
 
 # Add bin dir to User PATH (idempotent, case-insensitive)
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -219,11 +235,10 @@ if (-not $hasBin) {
     $newPath = ($pathParts + $BinDir) -join ";"
     [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
     $env:Path = "$BinDir;$env:Path"
-    Broadcast-EnvChange
     Write-Ok "Added $BinDir to User PATH"
 }
 
-# Register native WIC Codec + Explorer Thumbnail Provider (per-user + machine if elevated)
+# Register native WIC Codec + Explorer Thumbnail Provider
 Write-Step "Registering Windows Imaging Component (WIC) codec & File Explorer thumbnails..."
 $wicDll = Join-Path $BinDir "hpcm_wic.dll"
 $regProc = Start-Process -FilePath "regsvr32.exe" -ArgumentList "/s", "`"$wicDll`"" -Wait -PassThru
@@ -233,27 +248,56 @@ if ($regProc.ExitCode -eq 0) {
     Write-Warn "regsvr32 returned exit code $($regProc.ExitCode)"
 }
 
-# Register Explorer right-click context menus & .hpcm file type
+# Register .hpcm default app -> Windows Photos (silent launcher, zero console flash) + Explorer context menus
 $hpcmExe = Join-Path $BinDir "hpcm.exe"
 $guiExe  = Join-Path $BinDir "hpcm_gui.exe"
+$svcExe  = Join-Path $BinDir "hpcm_svc.exe"
 
+Write-Step "Setting Windows Photos as default app for .hpcm files..."
 New-Item -Path "HKCU:\Software\Classes\.hpcm" -Force | Out-Null
-Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm" -Name "(default)" -Value "HPCM.Image.2"
-Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm" -Name "Content Type" -Value "image/x-hpcm"
+Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm" -Name "(default)"     -Value "HPCM.Image.2"
+Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm" -Name "Content Type"  -Value "image/x-hpcm"
 Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm" -Name "PerceivedType" -Value "image"
 
+# Advertise both Windows Photos and HPCM in Open With
+New-Item -Path "HKCU:\Software\Classes\.hpcm\OpenWithProgids" -Force | Out-Null
+Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm\OpenWithProgids" -Name "HPCM.Image.2"                        -Value ""
+Set-ItemProperty -Path "HKCU:\Software\Classes\.hpcm\OpenWithProgids" -Name "AppX43hnxtbyyps62jhe9sqpdzxn1790zetc" -Value ""
+
+New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\DefaultIcon" -Force | Out-Null
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2"             -Name "(default)" -Value "HPCM Neural Compressed Image"
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\DefaultIcon" -Name "(default)" -Value "`"$guiExe`",0"
+
+# Default double-click action -> decode via warm GPU service & open seamlessly in Windows Photos
 New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\open\command" -Force | Out-Null
-Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2" -Name "(default)" -Value "HPCM Neural Compressed Image"
-Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\open" -Name "(default)" -Value "Open with HPCM"
-Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\open\command" -Name "(default)" -Value "`"$hpcmExe`" `"%1`""
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\open"         -Name "(default)" -Value "Open in Photos"
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\open\command" -Name "(default)" -Value "`"$guiExe`" --open-photos `"%1`""
+
+# Secondary context menu actions for .hpcm
+New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\OpenInHPCM\command" -Force | Out-Null
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\OpenInHPCM"         -Name "(default)" -Value "Open in HPCM App"
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\OpenInHPCM\command" -Name "(default)" -Value "`"$guiExe`" `"%1`""
 
 New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG\command" -Force | Out-Null
-Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG" -Name "(default)" -Value "Convert to PNG (HPCM)"
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG"         -Name "(default)" -Value "Convert to PNG (HPCM)"
 Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG\command" -Name "(default)" -Value "`"$hpcmExe`" decode `"%1`""
 
+# Context menu on standard images -> Compress to .hpcm
 New-Item -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM\command" -Force | Out-Null
-Set-ItemProperty -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM" -Name "(default)" -Value "Compress to .hpcm (HPCM)"
+Set-ItemProperty -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM"         -Name "(default)" -Value "Compress to .hpcm (HPCM)"
 Set-ItemProperty -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM\command" -Name "(default)" -Value "`"$hpcmExe`" encode `"%1`""
+Write-Ok "Configured Windows Photos as default app for .hpcm & registered context menus"
+
+# Configure Rename-to-Convert login auto-start (HKCU\...\Run\HPCMService)
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+if (-not $NoWatch) {
+    New-Item -Path $runKey -Force | Out-Null
+    Set-ItemProperty -Path $runKey -Name "HPCMService" -Value "`"$svcExe`" --idle-timeout 300 --lazy"
+    Write-Ok "Enabled automatic rename-to-convert (photo.png <-> photo.hpcm across %USERPROFILE%)"
+} else {
+    Remove-ItemProperty -Path $runKey -Name "HPCMService" -ErrorAction SilentlyContinue
+    Write-Ok "Rename-to-convert watcher disabled (-NoWatch; enable anytime with 'hpcm watch on')"
+}
 
 # Register Windows Settings -> Apps -> Installed apps (Add/Remove Programs) entry
 $arpKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HPCMWin"
@@ -274,48 +318,91 @@ Set-ItemProperty -Path $arpKey -Name "NoModify"             -Type DWord -Value 1
 Set-ItemProperty -Path $arpKey -Name "NoRepair"             -Type DWord -Value 1
 Write-Ok "Registered in Windows Settings -> Installed apps (one-click uninstall)"
 
-# Register MSIX Windows Image Extension (enables sandboxed Windows 11 Photos app!)
+# Check Windows Developer Mode before registering MSIX Windows 11 Photos Image Extension
 if (-not $NoMsix) {
-    Write-Step "Registering Windows 11 Photos MSIX Image Extension..."
-    $manifestPath = Join-Path $BinDir "AppxManifest.xml"
-    $msixPath     = Join-Path $BinDir "HPCMImageExtension.msix"
+    $skipMsixThisRun = $false
+    Write-Step "Checking Windows Developer Mode for MSIX Image Extension..."
+    if (Test-DeveloperModeEnabled) {
+        Write-Ok "Windows Developer Mode is enabled"
+    } else {
+        $canPrompt = (-not $NonInteractive) -and [Environment]::UserInteractive
+        try { if ([Console]::IsInputRedirected) { $canPrompt = $false } } catch {}
 
-    # Ensure minimal PNG assets exist next to AppxManifest.xml for loose Developer-Mode registration
-    $assetsDir = Join-Path $BinDir "Assets"
-    if ((Test-Path $manifestPath) -and (-not (Test-Path (Join-Path $assetsDir "StoreLogo.png")))) {
-        New-Item -ItemType Directory -Force -Path $assetsDir | Out-Null
-        try {
-            Add-Type -AssemblyName System.Drawing
-            foreach ($pair in @(@("StoreLogo.png",50), @("AppList.png",44), @("MedTile.png",150))) {
-                $bmp = New-Object System.Drawing.Bitmap($pair[1], $pair[1])
-                $g = [System.Drawing.Graphics]::FromImage($bmp)
-                $g.Clear([System.Drawing.Color]::FromArgb(255, 22, 92, 168))
-                $g.Dispose()
-                $bmp.Save((Join-Path $assetsDir $pair[0]), [System.Drawing.Imaging.ImageFormat]::Png)
-                $bmp.Dispose()
+        if ($canPrompt) {
+            Write-Host ""
+            Write-Host "  [Action Needed] Windows Developer Mode is currently OFF." -ForegroundColor Yellow
+            Write-Host "  Windows 11 requires Developer Mode to register the native Photos MSIX Image Extension." -ForegroundColor Gray
+            Write-Host "  Opening Windows Settings -> System -> For developers..." -ForegroundColor Cyan
+            try { Start-Process "ms-settings:developers" } catch {}
+
+            while (-not (Test-DeveloperModeEnabled)) {
+                Write-Host ""
+                $reply = ""
+                try {
+                    $reply = Read-Host "  Toggle 'Developer Mode' ON in Settings, then press Enter to continue (or type 's' to skip MSIX)"
+                } catch {
+                    $skipMsixThisRun = $true
+                    break
+                }
+                if ($reply -and $reply.Trim().ToLower() -eq "s") {
+                    Write-Warn "Skipping MSIX registration (double-clicking .hpcm still opens in Windows Photos, and Explorer thumbnails remain active)."
+                    $skipMsixThisRun = $true
+                    break
+                }
+                if (-not (Test-DeveloperModeEnabled)) {
+                    Write-Warn "Developer Mode still appears OFF. Flip 'Developer Mode' ON and confirm the prompt, then press Enter (or 's' to skip)."
+                }
             }
-        } catch {}
+            if (-not $skipMsixThisRun) {
+                Write-Ok "Windows Developer Mode enabled! Continuing installation..."
+            }
+        } else {
+            Write-Warn "Windows Developer Mode is OFF (non-interactive session). Enable Settings -> System -> For developers -> Developer Mode and re-run to register the MSIX extension."
+        }
     }
 
-    # Try 1: Register AppxManifest directly (works seamlessly if Windows Developer Mode is enabled!)
-    if (Test-Path $manifestPath) {
-        try {
-            Add-AppxPackage -Register $manifestPath -ForceApplicationShutdown -ErrorAction Stop
-            Write-Ok "Registered HPCMImageExtension for Windows 11 Photos (MSIX AppExtension)"
-        } catch {
-            # Try 2: Sideload signed .msix if present
-            if (Test-Path $msixPath) {
-                try {
-                    Add-AppxPackage -Path $msixPath -ForceApplicationShutdown -ErrorAction Stop
-                    Write-Ok "Installed HPCMImageExtension.msix for Windows 11 Photos"
-                } catch {
-                    Write-Warn "Windows 11 Photos MSIX extension requires Developer Mode enabled (Settings -> System -> For developers -> Developer Mode) or trusting the local cert."
-                    Write-Warn "File Explorer thumbnails, classic WIC apps, right-click Compress/Convert, CLI & GUI are already active!"
+    if (-not $skipMsixThisRun) {
+        Write-Step "Registering Windows 11 Photos MSIX Image Extension..."
+        $manifestPath = Join-Path $BinDir "AppxManifest.xml"
+        $msixPath     = Join-Path $BinDir "HPCMImageExtension.msix"
+
+        # Ensure minimal PNG assets exist next to AppxManifest.xml for loose Developer-Mode registration
+        $assetsDir = Join-Path $BinDir "Assets"
+        if ((Test-Path $manifestPath) -and (-not (Test-Path (Join-Path $assetsDir "StoreLogo.png")))) {
+            New-Item -ItemType Directory -Force -Path $assetsDir | Out-Null
+            try {
+                Add-Type -AssemblyName System.Drawing
+                foreach ($pair in @(@("StoreLogo.png",50), @("AppList.png",44), @("MedTile.png",150))) {
+                    $bmp = New-Object System.Drawing.Bitmap($pair[1], $pair[1])
+                    $g = [System.Drawing.Graphics]::FromImage($bmp)
+                    $g.Clear([System.Drawing.Color]::FromArgb(255, 22, 92, 168))
+                    $g.Dispose()
+                    $bmp.Save((Join-Path $assetsDir $pair[0]), [System.Drawing.Imaging.ImageFormat]::Png)
+                    $bmp.Dispose()
+                }
+            } catch {}
+        }
+
+        if (Test-Path $manifestPath) {
+            try {
+                Add-AppxPackage -Register $manifestPath -ForceApplicationShutdown -ErrorAction Stop
+                Write-Ok "Registered HPCMImageExtension for Windows 11 Photos (MSIX AppExtension)"
+            } catch {
+                if (Test-Path $msixPath) {
+                    try {
+                        Add-AppxPackage -Path $msixPath -ForceApplicationShutdown -ErrorAction Stop
+                        Write-Ok "Installed HPCMImageExtension.msix for Windows 11 Photos"
+                    } catch {
+                        Write-Warn "MSIX registration skipped (Developer Mode or trusted cert required). Windows Photos double-click open, Explorer thumbnails, rename-to-convert, CLI & GUI are all active!"
+                    }
                 }
             }
         }
     }
 }
+
+# Notify Windows Explorer of PATH & file association updates
+Broadcast-ShellAndEnvChange
 
 # Create Start Menu shortcut for native GUI
 try {
@@ -324,18 +411,30 @@ try {
     $sc = $ws.CreateShortcut((Join-Path $startMenu "HPCM.lnk"))
     $sc.TargetPath = $guiExe
     $sc.WorkingDirectory = $BinDir
-    $sc.Description = "HPCM v2.2 Neural Image Codec"
+    $sc.Description = "HPCM v2.3 Neural Image Codec"
     $sc.Save()
     Write-Ok "Created Start Menu shortcut (HPCM)"
 } catch {}
 
-# Start warm background codec service (auto-sleeps after 5 min idle)
-try { & $hpcmExe service start | Out-Null } catch {}
+# Start background service (with rename-to-convert watcher active in standby / 0 MB VRAM)
+if (Test-Path $svcExe) {
+    try {
+        if (-not $NoWatch) {
+            Start-Process -FilePath $svcExe -ArgumentList "--idle-timeout", "300", "--lazy" -WindowStyle Hidden
+        } else {
+            & $hpcmExe service start | Out-Null
+        }
+    } catch {}
+}
 
 Write-Host ""
 Write-Host "  Done! HPCM $targetTag is installed (default model: $modelFileName)." -ForegroundColor Green
-Write-Host "  - Open a new terminal and run:  hpcm bench" -ForegroundColor Gray
-Write-Host "  - Update anytime with:          hpcm update   (or re-run this one-liner)" -ForegroundColor Gray
-Write-Host "  - Uninstall anytime with:       hpcm uninstall  (or Settings -> Installed apps)" -ForegroundColor Gray
-Write-Host "  - Right-click any photo -> 'Compress to .hpcm (HPCM)'" -ForegroundColor Gray
+Write-Host "  - Double-click any .hpcm file to open directly in Windows Photos" -ForegroundColor Gray
+if (-not $NoWatch) {
+    Write-Host "  - Rename any photo.png/.jpg -> photo.hpcm to compress (or .hpcm -> .png/.jpg to decompress!)" -ForegroundColor Gray
+    Write-Host "  - Toggle rename-to-convert anytime with:  hpcm watch on | off | status" -ForegroundColor Gray
+}
+Write-Host "  - Benchmark your GPU/CPU with:            hpcm bench" -ForegroundColor Gray
+Write-Host "  - Update anytime with:                    hpcm update   (or re-run this one-liner)" -ForegroundColor Gray
+Write-Host "  - Uninstall anytime with:                 hpcm uninstall  (or Settings -> Installed apps)" -ForegroundColor Gray
 Write-Host ""

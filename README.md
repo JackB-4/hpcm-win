@@ -7,7 +7,7 @@
 
 **Fast, native neural image compression for Windows.**
 
-HPCM Win compresses photos into ultra-small `.hpcm` files using the [LIC-HPCM](https://github.com/lyq133/LIC-HPCM) (*ICCV 2025*) neural compression architecture, runs natively on NVIDIA, AMD, Intel GPUs (including integrated graphics), and 64-bit CPUs, and integrates directly into Windows so `.hpcm` images display thumbnails in File Explorer and open in Windows Photos, Paint, and other WIC-compatible apps.
+HPCM Win compresses photos into ultra-small `.hpcm` files using the [LIC-HPCM](https://github.com/lyq133/LIC-HPCM) (*ICCV 2025*) neural compression architecture, runs natively on NVIDIA, AMD, Intel GPUs (including integrated graphics), and 64-bit CPUs, and integrates directly into Windows so you can rename files to convert them, preview thumbnails in File Explorer, and double-click `.hpcm` images to open them straight in **Windows Photos**.
 
 ---
 
@@ -20,9 +20,10 @@ irm https://raw.githubusercontent.com/JackB-4/hpcm-win/main/install.ps1 | iex
 ```
 
 **What this does:**
-- Installs the ~1.2 MB native Windows runtime (`hpcm`, GUI app, Windows WIC codec, Explorer thumbnail handler, and MSIX Image Extension) to `%LOCALAPPDATA%\HPCM` — no Python, PyTorch, or CUDA Toolkit required.
+- Installs the ~1.2 MB native Windows runtime (`hpcm`, GUI app, background codec & rename watcher, Windows WIC codec, Explorer thumbnail handler, and MSIX Image Extension) to `%LOCALAPPDATA%\HPCM` — no Python, PyTorch, or CUDA Toolkit required.
 - Downloads the default quantized **`HPCM-v2.hpcmq`** model (~87 MB), quantization-aware trained specifically for `hpcm-win`'s INT8 engine.
-- Adds `hpcm` to your user `PATH`, registers File Explorer thumbnails & right-click actions, adds **HPCM** to the Start Menu, and registers **HPCM Win** in Windows **Settings → Installed apps** for easy one-click removal.
+- Sets **Windows Photos** as the default app for `.hpcm` files, enables **rename-to-convert** (`photo.png` ↔ `photo.hpcm`), registers File Explorer thumbnails & right-click actions, adds `hpcm` to your `PATH`, adds **HPCM** to the Start Menu, and registers **HPCM Win** in **Settings → Installed apps**.
+- If **Windows Developer Mode** is not yet enabled, the installer opens Windows Settings directly to the Developer Mode switch and pauses so you can turn it on (or skip MSIX) before finishing.
 
 **Updating:** Run the exact same PowerShell command again anytime, run `hpcm update` from any terminal, or click **Update** in the HPCM app. Updates replace binaries in-place while keeping your existing models and settings intact.
 
@@ -32,13 +33,14 @@ You can also download standalone binaries, the MSIX package, and quantized model
 
 ## Features
 
+- **Rename to compress or decompress** — Simply rename `photo.png` (or `.jpg`, `.webp`, `.bmp`, `.tif`, `.gif`, `.heic`, `.avif`) to `photo.hpcm` in File Explorer to compress it automatically in-place — and rename `photo.hpcm` back to `.png`, `.jpg`, `.bmp`, or `.tif` to decompress it. Watches your user profile while skipping `AppData`, hidden/dot folders, `Temp`, and developer caches, using 0 MB VRAM when idle (`hpcm watch on|off|status`).
+- **Windows Photos as the default `.hpcm` viewer** — Double-click any `.hpcm` image to open it directly in Microsoft Windows Photos with zero terminal window flash, alongside instant File Explorer thumbnails (<1 ms via embedded preview thumbnails) and right-click context menu actions.
 - **Tiny footprint, zero heavy dependencies** — Complete native C++20 runtime is **1.2 MB** with no Python runtime or multi-GB GPU SDKs.
 - **Quantization-aware `HPCM-v2` default model** — Trained with exact W7×A8 quantization-aware training for `hpcm-win`, outperforming the official ICCV 2025 `HPCM_Large` (`λ=0.0018`) checkpoint across Kodak, CLIC Pro Valid, and Tecnick in both PSNR and perceptual quality (MS-SSIM / LPIPS) while running in INT8 at ~28 ms on GPU.
-- **Native Windows Photos & File Explorer support** — Open `.hpcm` files directly in Windows Photos, Paint, Windows Photo Viewer, and other WIC-aware apps, with instant File Explorer thumbnails (<1 ms via embedded preview thumbnails) and right-click context menu actions.
 - **Broad GPU acceleration** — Automatically uses native INT8 Tensor Core / DP4a acceleration on NVIDIA GPUs (via Windows' built-in display driver) and Direct3D 12 Shader Model 6.4 compute shaders on AMD and Intel discrete and integrated GPUs.
 - **Fast on any 64-bit CPU** — Runs on every 64-bit Windows PC and automatically picks the fastest available SIMD instruction set at runtime (`AVX-512 VNNI`, `AVX-VNNI`, `AVX2`, `SSSE3`, or `SSE2`).
 - **Cross-device compatible `.hpcm` files** — Files compressed on any GPU or CPU decode identically on any other GPU or CPU.
-- **Warm background decoder** — Automatically keeps the model ready while browsing `.hpcm` images in Explorer or Photos, then frees GPU/system memory after 5 minutes of inactivity.
+- **Warm background service with automatic VRAM unload** — Keeps the model warm while browsing or converting photos, then frees 100% of GPU VRAM back to 0 MB after 5 minutes of inactivity.
 - **Clean, complete uninstall** — Remove everything cleanly via `hpcm uninstall`, Windows **Settings → Installed apps**, the **Uninstall...** button in the app, or a one-line PowerShell command.
 
 ---
@@ -69,13 +71,15 @@ Steady-state encode / decode times measured with `HPCM-v2` (`HPCM_Large`, 89.7M 
 
 ## Usage
 
-### Desktop App & File Explorer
+### File Explorer & Windows Photos
 
-- **HPCM App:** Open **HPCM** from the Start Menu and drag-and-drop any PNG, JPG, WebP, BMP, TIFF, or `.hpcm` file to compress, decompress, switch models, update, or uninstall.
-- **File Explorer:**
+- **Rename to compress:** Rename `photo.png` (or `.jpg`, `.webp`, `.bmp`, `.tif`, `.gif`, `.heic`, `.avif`) → `photo.hpcm` and HPCM automatically compresses it in-place.
+- **Rename to decompress:** Rename `photo.hpcm` → `photo.png` (or `.jpg`, `.bmp`, `.tif`) and HPCM automatically decodes it in-place.
+- **Open in Windows Photos:** Double-click any `.hpcm` file to view it straight in Windows Photos.
+- **Right-click menus:**
   - Right-click any image → **Compress to .hpcm (HPCM)**
-  - Right-click any `.hpcm` file → **Convert to PNG (HPCM)**
-  - Double-click or preview `.hpcm` files directly in Windows Photos, Paint, or any WIC-compatible viewer.
+  - Right-click any `.hpcm` file → **Open in Photos**, **Open in HPCM App**, or **Convert to PNG (HPCM)**
+- **HPCM App:** Open **HPCM** from the Start Menu and drag-and-drop any PNG, JPG, WebP, BMP, TIFF, or `.hpcm` file to compress, decompress, switch models, update, or uninstall.
 
 ### Command Line (`hpcm`)
 
@@ -84,19 +88,22 @@ Steady-state encode / decode times measured with `HPCM-v2` (`HPCM_Large`, 89.7M 
 hpcm encode photo.png
 hpcm encode photo.jpg output.hpcm --no-thumb    # smallest possible file (omit Explorer preview thumb)
 
-# Decompress back to PNG (or decode and open immediately)
+# Decompress back to PNG, JPG, BMP, or TIFF (or decode and open immediately)
 hpcm decode output.hpcm
-hpcm decode output.hpcm restored.png --open
+hpcm decode output.hpcm restored.jpg --open
 
 # Select a specific backend
 hpcm encode photo.png --cuda                    # NVIDIA GPU
 hpcm encode photo.png --d3d12                   # Direct3D 12 GPU (AMD / Intel / NVIDIA)
 hpcm encode photo.png --cpu                     # CPU (auto-detects best SIMD)
 
-# Inspect file metadata (dimensions, bitrate, model)
-hpcm info output.hpcm
+# Toggle automatic rename-to-convert watcher
+hpcm watch status
+hpcm watch off
+hpcm watch on
 
-# Benchmark your hardware
+# Inspect file metadata & benchmark your hardware
+hpcm info output.hpcm
 hpcm bench
 hpcm bench photo.png --iters 5
 
@@ -132,13 +139,13 @@ python tools/convert_hpcmq.py -i checkpoint.pth.tar -o "$env:LOCALAPPDATA\HPCM\m
 | **AMD Ryzen 1000–5000, Intel 4th–11th Gen** | CPU AVX2 | Automatic runtime detection |
 | **Older 64-bit x86 CPUs / VMs** | CPU SSSE3 / SSE2 | Runs on any 64-bit Windows CPU |
 
-**Requirements:** Windows 10 (1903+) or Windows 11 (64-bit). For sandboxed Windows 11 Photos MSIX registration, Windows Developer Mode is recommended (classic WIC apps and File Explorer thumbnails work regardless).
+**Requirements:** Windows 10 (1903+) or Windows 11 (64-bit). For sandboxed Windows 11 Photos MSIX registration, Windows Developer Mode is recommended (the installer guides you through enabling it if it's turned off).
 
 ---
 
 ## Uninstall
 
-You can completely remove HPCM Win (binaries, warm service, Windows Photos MSIX extension, WIC codec, Explorer context menus, Start Menu shortcut, User PATH, Installed Apps entry, and downloaded models) in any of four ways:
+You can completely remove HPCM Win (binaries, background rename watcher & startup entry, Windows Photos MSIX extension, WIC codec, Explorer context menus, Start Menu shortcut, User PATH, Installed Apps entry, and downloaded models) in any of four ways:
 
 - **CLI:** `hpcm uninstall` *(add `--keep-models` to preserve `.hpcmq` files, `--yes` to skip confirmation)*
 - **Windows Settings:** Open **Settings → Apps → Installed apps**, find **HPCM Win**, and click **Uninstall**
