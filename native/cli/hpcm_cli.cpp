@@ -29,7 +29,7 @@
 
 namespace fs = std::filesystem;
 
-static constexpr const char* HPCM_VERSION = "2.3.1";
+static constexpr const char* HPCM_VERSION = "2.4.0";
 static constexpr const char* GITHUB_OWNER = "JackB-4";
 static constexpr const char* GITHUB_REPO  = "hpcm-win";
 
@@ -80,7 +80,8 @@ std::string find_default_model(uint64_t required_hash = 0) {
                 std::wstring stem = ent.path().stem().wstring();
                 for (auto& c : stem) c = (wchar_t)towlower(c);
                 int rank = 1;
-                if (stem.find(L"hpcm-v2") != std::wstring::npos) rank = 3;
+                if (stem == L"hpcm") rank = 4;
+                else if (stem.find(L"hpcm") != std::wstring::npos) rank = 3;
                 else if (stem.find(L"general") != std::wstring::npos) rank = 2;
                 if (rank > best_rank) {
                     best_rank = rank;
@@ -301,14 +302,14 @@ void print_help() {
     printf(
         "HPCM v%s - Native GPU (CUDA PTX / D3D12 SM6.4) & Multi-ISA CPU Neural Image Codec\n\n"
         "Usage:\n"
-        "  hpcm encode <image> [out.hpcm] [--model path.hpcmq] [--auto|--gpu|--cuda|--d3d12|--cpu] [--no-thumb]\n"
-        "  hpcm decode <file.hpcm> [out.png|jpg|bmp|tif] [--model path.hpcmq] [--auto|--gpu|--cuda|--d3d12|--cpu] [--open]\n"
+        "  hpcm encode <image> [out.hpcm] [--auto|--gpu|--cuda|--d3d12|--cpu] [--no-thumb]\n"
+        "  hpcm decode <file.hpcm> [out.png|jpg|bmp|tif] [--auto|--gpu|--cuda|--d3d12|--cpu] [--open]\n"
         "  hpcm info   <file.hpcm>\n"
-        "  hpcm bench  [image] [--model path.hpcmq] [--auto|--gpu|--cuda|--d3d12|--cpu] [--iters N]\n"
+        "  hpcm bench  [image] [--auto|--gpu|--cuda|--d3d12|--cpu] [--iters N]\n"
         "  hpcm watch  <on|off|status>          Toggle automatic rename-to-encode/decode watcher\n"
         "  hpcm service <start|stop|status>\n"
         "  hpcm update [--check] [--force]\n"
-        "  hpcm uninstall [--keep-models] [--yes]\n"
+        "  hpcm uninstall [--yes]\n"
         "  hpcm version\n\n"
         "One-line install / OTA update:\n"
         "  irm https://raw.githubusercontent.com/JackB-4/hpcm-win/main/install.ps1 | iex\n",
@@ -537,7 +538,7 @@ int main(int argc, char** argv) {
         std::string in_path = pos[0];
         fs::path out_p = (pos.size() >= 2) ? fs::path(hpcm::utf8_to_wide(pos[1])) : fs::path(hpcm::utf8_to_wide(in_path)).replace_extension(L".hpcm");
         if (model_path.empty()) model_path = find_default_model();
-        if (model_path.empty()) { fprintf(stderr, "No .hpcmq model found. Pass --model <file.hpcmq>.\n"); return 1; }
+        if (model_path.empty()) { fprintf(stderr, "HPCM.hpcmq model not found. Run `hpcm update` to download it.\n"); return 1; }
 
         HpcmContext* ctx = hpcm_create(model_path.c_str(), dev, threads);
         if (!ctx) { fprintf(stderr, "Init failed: %s\n", hpcm_last_error()); return 1; }
@@ -565,7 +566,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Invalid .hpcm file: %s\n", hpcm_last_error()); return 1;
         }
         if (model_path.empty()) model_path = find_default_model(info.model_hash);
-        if (model_path.empty()) { fprintf(stderr, "No matching .hpcmq model found for '%s'.\n", info.model_name); return 1; }
+        if (model_path.empty()) { fprintf(stderr, "HPCM.hpcmq model not found. Run `hpcm update` to download it.\n"); return 1; }
 
         HpcmContext* ctx = hpcm_create(model_path.c_str(), dev, threads);
         if (!ctx) { fprintf(stderr, "Init failed: %s\n", hpcm_last_error()); return 1; }
@@ -583,7 +584,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "bench") {
         if (model_path.empty()) model_path = find_default_model();
-        if (model_path.empty()) { fprintf(stderr, "No .hpcmq model found.\n"); return 1; }
+        if (model_path.empty()) { fprintf(stderr, "HPCM.hpcmq model not found. Run `hpcm update` to download it.\n"); return 1; }
         auto t0 = std::chrono::high_resolution_clock::now();
         HpcmContext* ctx = hpcm_create(model_path.c_str(), dev, threads);
         double load_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();

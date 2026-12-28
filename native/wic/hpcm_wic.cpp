@@ -190,7 +190,8 @@ private:
                     std::wstring stem = ent.path().stem().wstring();
                     for (auto& c : stem) c = (wchar_t)towlower(c);
                     int rank = 1;
-                    if (stem.find(L"hpcm-v2") != std::wstring::npos) rank = 3;
+                    if (stem == L"hpcm") rank = 4;
+                    else if (stem.find(L"hpcm") != std::wstring::npos) rank = 3;
                     else if (stem.find(L"general") != std::wstring::npos) rank = 2;
                     if (rank > best_rank) {
                         best_rank = rank;
@@ -679,7 +680,7 @@ HRESULT register_codec(HKEY root) {
 
     set_reg_sz(root, kDec.c_str(), L"Author", L"HPCM Win");
     set_reg_sz(root, kDec.c_str(), L"FriendlyName", L"HPCM Neural Image Decoder");
-    set_reg_sz(root, kDec.c_str(), L"Version", L"2.3.1.0");
+    set_reg_sz(root, kDec.c_str(), L"Version", L"2.4.0.0");
     set_reg_sz(root, kDec.c_str(), L"SpecVersion", L"1.0.0.0");
     set_reg_sz(root, kDec.c_str(), L"Vendor", vendorGuid);
     set_reg_sz(root, kDec.c_str(), L"ContainerFormat", fmtGuid);

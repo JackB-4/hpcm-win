@@ -2,7 +2,7 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/JackB-4/hpcm-win?style=flat-square&color=blue)](https://github.com/JackB-4/hpcm-win/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)](https://github.com/JackB-4/hpcm-win/releases/latest)
-[![Runtime Size](https://img.shields.io/badge/runtime-1.2%20MB-brightgreen?style=flat-square)](https://github.com/JackB-4/hpcm-win/releases/latest)
+[![Runtime Size](https://img.shields.io/badge/runtime-1.3%20MB-brightgreen?style=flat-square)](https://github.com/JackB-4/hpcm-win/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 
 **Fast, native neural image compression for Windows.**
@@ -20,23 +20,23 @@ irm https://raw.githubusercontent.com/JackB-4/hpcm-win/main/install.ps1 | iex
 ```
 
 **What this does:**
-- Installs the ~1.2 MB native Windows runtime (`hpcm`, GUI app, background codec & rename watcher, Windows WIC codec, Explorer thumbnail handler, and MSIX Image Extension) to `%LOCALAPPDATA%\HPCM` — no Python, PyTorch, or CUDA Toolkit required.
-- Downloads the default quantized **`HPCM-v2.hpcmq`** model (~87 MB), quantization-aware trained specifically for `hpcm-win`'s INT8 engine.
-- Sets **Windows Photos** as the default app for `.hpcm` files, enables **rename-to-convert** (`photo.png` ↔ `photo.hpcm`), registers File Explorer thumbnails & right-click actions, adds `hpcm` to your `PATH`, adds **HPCM** to the Start Menu, and registers **HPCM Win** in **Settings → Installed apps**.
+- Installs the ~1.3 MB native Windows runtime (`hpcm`, GUI app, background codec & rename watcher, Windows WIC codec, Explorer thumbnail handler, and MSIX Image Extension) to `%LOCALAPPDATA%\HPCM` — no Python, PyTorch, or CUDA Toolkit required.
+- Downloads the built-in quantized **`HPCM.hpcmq`** model (~87 MB), trained with perceptual visual masking (MILO), DINOv2 Jacobian Lens (JLD), human-portrait data, anti-weave regularization, and exact W7×A8 quantization-aware training for `hpcm-win`.
+- Sets **Windows Photos** as the default app for `.hpcm` files, enables **rename-to-convert** (`photo.png` ↔ `photo.hpcm`), registers File Explorer thumbnails & right-click actions with a native Windows progress bar, adds `hpcm` to your `PATH`, adds **HPCM** to the Start Menu, and registers **HPCM Win** in **Settings → Installed apps**.
 - If **Windows Developer Mode** is not yet enabled, the installer opens Windows Settings directly to the Developer Mode switch and pauses so you can turn it on (or skip MSIX) before finishing.
 
-**Updating:** Run the exact same PowerShell command again anytime, run `hpcm update` from any terminal, or click **Update** in the HPCM app. Updates replace binaries in-place while keeping your existing models and settings intact.
+**Updating:** Run the exact same PowerShell command again anytime, run `hpcm update` from any terminal, or click **Update** in the HPCM app. Updates replace binaries and refresh the default model in-place while preserving your settings.
 
-You can also download standalone binaries, the MSIX package, and quantized model files directly from the [**Releases page**](https://github.com/JackB-4/hpcm-win/releases/latest).
+You can also download standalone binaries, the MSIX package, and `HPCM.hpcmq` directly from the [**Releases page**](https://github.com/JackB-4/hpcm-win/releases/latest).
 
 ---
 
 ## Features
 
 - **Rename to compress or decompress** — Simply rename `photo.png` (or `.jpg`, `.webp`, `.bmp`, `.tif`, `.gif`, `.heic`, `.avif`) to `photo.hpcm` in File Explorer to compress it automatically in-place — and rename `photo.hpcm` back to `.png`, `.jpg`, `.bmp`, or `.tif` to decompress it. Watches your user profile while skipping `AppData`, hidden/dot folders, `Temp`, and developer caches, using 0 MB VRAM when idle (`hpcm watch on|off|status`).
-- **Windows Photos as the default `.hpcm` viewer** — Double-click any `.hpcm` image to open it directly in Microsoft Windows Photos with zero terminal window flash, alongside instant File Explorer thumbnails (<1 ms via embedded preview thumbnails) and right-click context menu actions.
-- **Tiny footprint, zero heavy dependencies** — Complete native C++20 runtime is **1.2 MB** with no Python runtime or multi-GB GPU SDKs.
-- **Quantization-aware `HPCM-v2` default model** — Trained with exact W7×A8 quantization-aware training for `hpcm-win`, outperforming the official ICCV 2025 `HPCM_Large` (`λ=0.0018`) checkpoint across Kodak, CLIC Pro Valid, and Tecnick in both PSNR and perceptual quality (MS-SSIM / LPIPS) while running in INT8 at ~28 ms on GPU.
+- **Windows Photos as the default `.hpcm` viewer** — Double-click any `.hpcm` image to open it directly in Microsoft Windows Photos with zero terminal window flash, alongside instant File Explorer thumbnails (<1 ms via embedded preview thumbnails) and right-click context menu actions with a native Windows progress dialog.
+- **Tiny footprint, zero heavy dependencies** — Complete native C++20 runtime is **1.3 MB** with no Python runtime or multi-GB GPU SDKs.
+- **High-fidelity perceptual + QAT default model** — Our built-in `HPCM.hpcmq` model runs natively in INT8 (`W7×A8`) and outperforms the official ICCV 2025 `HPCM_Large` (`λ=0.0018`) **FP32** paper model across every metric (PSNR, MS-SSIM, LPIPS, JLD-fast, and MILO MOS) on Kodak, CLIC Pro Valid, Tecnick, and real human portraits — with zero checkerboard artifacts and crisp eyes, faces, and fine textures.
 - **Broad GPU acceleration** — Automatically uses native INT8 Tensor Core / DP4a acceleration on NVIDIA GPUs (via Windows' built-in display driver) and Direct3D 12 Shader Model 6.4 compute shaders on AMD and Intel discrete and integrated GPUs.
 - **Fast on any 64-bit CPU** — Runs on every 64-bit Windows PC and automatically picks the fastest available SIMD instruction set at runtime (`AVX-512 VNNI`, `AVX-VNNI`, `AVX2`, `SSSE3`, or `SSE2`).
 - **Cross-device compatible `.hpcm` files** — Files compressed on any GPU or CPU decode identically on any other GPU or CPU.
@@ -47,22 +47,24 @@ You can also download standalone binaries, the MSIX package, and quantized model
 
 ## Performance
 
-Steady-state encode / decode times measured with `HPCM-v2` (`HPCM_Large`, 89.7M parameters) on an **NVIDIA RTX 3070** and **AMD Ryzen 7 5800X (8C/16T)**:
+Steady-state encode / decode times measured with `HPCM.hpcmq` (`HPCM_Large`, 89.7M parameters) on an **NVIDIA RTX 3070** and **AMD Ryzen 7 5800X (8C/16T)**:
 
 | Resolution | NVIDIA RTX GPU *(CUDA)* | Direct3D 12 GPU *(AMD / Intel / iGPU)* | CPU *(AVX2, 16T)* |
 |---|---|---|---|
 | **512 × 512** | **20 ms** enc / **18 ms** dec | **35 ms** enc / **31 ms** dec | **318 ms** enc / **300 ms** dec |
-| **768 × 512 (Kodak)** | **28 ms** enc / **25 ms** dec | **48 ms** enc / **42 ms** dec | — |
+| **768 × 512 (Kodak)** | **28 ms** enc / **26 ms** dec | **49 ms** enc / **44 ms** dec | **479 ms** enc / **527 ms** dec |
 | **1024 × 1024** | **77 ms** enc / **61 ms** dec | **134 ms** enc / **108 ms** dec | **1.28 s** enc / **1.22 s** dec |
 | **1920 × 1080** | **184 ms** enc / **143 ms** dec | **306 ms** enc / **253 ms** dec | **3.28 s** enc / **3.30 s** dec |
 | **3840 × 2160 (4K)** | **597 ms** enc / **464 ms** dec | **1.01 s** enc / **839 ms** dec | — |
 
-### Default Model Quality (`HPCM-v2.hpcmq`, Live `hpcm.exe` INT8)
+### Built-In Model Quality (`HPCM.hpcmq`, Live `hpcm.exe` INT8)
 
-| Benchmark | Bitrate | PSNR | MS-SSIM | vs. Official HPCM-Large INT8 (Matched bpp) |
+| Benchmark | Bitrate | PSNR | MS-SSIM | vs. Official `HPCM_Large` FP32 |
 |---|---|---|---|---|
-| **Kodak (24)** | `0.100 bpp` | `29.11 dB` | `11.77 dB` | **`+0.22 dB` PSNR (`-7.1%` BD-rate) · `+0.45 dB` MS-SSIM** |
-| **CLIC Pro Valid (41)** | `0.079 bpp` | `31.15 dB` | `13.46 dB` | **`+0.42 dB` PSNR (`-12.2%` BD-rate) · `+0.72 dB` MS-SSIM** |
+| **Kodak (24)** | `0.108 bpp` | `29.34 dB` | `12.35 dB` | **`+0.04 dB` BD-PSNR (`+0.17 dB` vs INT8) · `+0.97 dB` MS-SSIM · `-15.8%` LPIPS · `+0.32` MILO MOS** |
+| **CLIC Pro Valid (41)** | `0.085 bpp` | `31.33 dB` | `13.88 dB` | **`+0.09 dB` BD-PSNR (`-2.7%` BD-rate) · `+0.43 dB` MS-SSIM vs v2** |
+| **Tecnick (100)** | `0.096 bpp` | `31.62 dB` | `14.60 dB` | **`+0.08 dB` BD-PSNR (`-1.9%` BD-rate) · `+0.30 dB` MS-SSIM vs v2** |
+| **Human Portraits (24)** | `0.060 bpp` | `33.93 dB` | `14.78 dB` | **`+1.09 dB` PSNR · `+1.38 dB` MS-SSIM · `-19.9%` LPIPS · `+0.40` MILO MOS** |
 
 - **Windows WIC decode (`1920 × 1080`):** ~184 ms full decode via the warm background service; **<1 ms** for File Explorer thumbnails.
 - **Modern VNNI CPUs:** Intel 12th Gen+ (`AVX-VNNI`) and AMD Ryzen 7000/9000 (`AVX-512 VNNI`) automatically accelerate CPU mode further with native INT8 dot-product instructions.
@@ -79,7 +81,7 @@ Steady-state encode / decode times measured with `HPCM-v2` (`HPCM_Large`, 89.7M 
 - **Right-click menus:**
   - Right-click any image → **Compress to .hpcm (HPCM)**
   - Right-click any `.hpcm` file → **Open in Photos**, **Open in HPCM App**, or **Convert to PNG (HPCM)**
-- **HPCM App:** Open **HPCM** from the Start Menu and drag-and-drop any PNG, JPG, WebP, BMP, TIFF, or `.hpcm` file to compress, decompress, switch models, update, or uninstall.
+- **HPCM App:** Open **HPCM** from the Start Menu and drag-and-drop any PNG, JPG, WebP, BMP, TIFF, or `.hpcm` file to compress, decompress, update, or uninstall.
 
 ### Command Line (`hpcm`)
 
@@ -111,17 +113,7 @@ hpcm bench photo.png --iters 5
 hpcm service status
 hpcm update --check
 hpcm update
-hpcm uninstall                                  # complete removal (add --keep-models to keep .hpcmq files)
-```
-
-### Models & Custom Checkpoints
-
-HPCM embeds a 64-bit model identifier inside every `.hpcm` file, so you can keep multiple `.hpcmq` models in `%LOCALAPPDATA%\HPCM\models\` and the decoder will automatically select the matching one.
-
-Pre-quantized models (`HPCM-v2.hpcmq`, `General-v1.hpcmq`, and `Cat-FINAL.hpcmq`) are available on the [Releases page](https://github.com/JackB-4/hpcm-win/releases/latest). You can also convert any PyTorch `HPCM_Base` or `HPCM_Large` checkpoint from [LIC-HPCM](https://github.com/lyq133/LIC-HPCM):
-
-```powershell
-python tools/convert_hpcmq.py -i checkpoint.pth.tar -o "$env:LOCALAPPDATA\HPCM\models\MyModel.hpcmq" --name "MyModel"
+hpcm uninstall
 ```
 
 ---
@@ -145,9 +137,9 @@ python tools/convert_hpcmq.py -i checkpoint.pth.tar -o "$env:LOCALAPPDATA\HPCM\m
 
 ## Uninstall
 
-You can completely remove HPCM Win (binaries, background rename watcher & startup entry, Windows Photos MSIX extension, WIC codec, Explorer context menus, Start Menu shortcut, User PATH, Installed Apps entry, and downloaded models) in any of four ways:
+You can completely remove HPCM Win (binaries, background rename watcher & startup entry, Windows Photos MSIX extension, WIC codec, Explorer context menus, Start Menu shortcut, User PATH, Installed Apps entry, and downloaded model) in any of four ways:
 
-- **CLI:** `hpcm uninstall` *(add `--keep-models` to preserve `.hpcmq` files, `--yes` to skip confirmation)*
+- **CLI:** `hpcm uninstall` *(add `--yes` to skip confirmation)*
 - **Windows Settings:** Open **Settings → Apps → Installed apps**, find **HPCM Win**, and click **Uninstall**
 - **HPCM App:** Click **Uninstall...** inside the app
 - **PowerShell one-liner:**

@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    HPCM v2.3 One-Line Installer & Over-The-Air (OTA) Updater for Windows 10/11.
+    HPCM v2.4 One-Line Installer & Over-The-Air (OTA) Updater for Windows 10/11.
 .DESCRIPTION
-    Run once to install; run again anytime to update in-place over the air (preserving custom models & settings).
+    Run once to install; run again anytime to update in-place over the air.
     One-liner:
       irm https://raw.githubusercontent.com/JackB-4/hpcm-win/main/install.ps1 | iex
 #>
@@ -19,7 +19,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Repo = "JackB-4/hpcm-win"
-$DefaultModelName = "HPCM-v2.hpcmq"
+$DefaultModelName = "HPCM.hpcmq"
 $InstallRoot = Join-Path $env:LOCALAPPDATA "HPCM"
 $BinDir      = Join-Path $InstallRoot "bin"
 $ModelsDir   = Join-Path $InstallRoot "models"
@@ -54,7 +54,7 @@ public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPt
 }
 
 Write-Host ""
-Write-Host "  HPCM v2.3 - Native GPU (CUDA PTX / D3D12 SM6.4) & Multi-ISA CPU Neural Image Codec" -ForegroundColor White
+Write-Host "  HPCM v2.4 - Native GPU (CUDA PTX / D3D12 SM6.4) & Multi-ISA CPU Neural Image Codec" -ForegroundColor White
 Write-Host "  Install / Over-The-Air Updater" -ForegroundColor DarkGray
 Write-Host ""
 
@@ -75,7 +75,7 @@ $localZip = ""
 
 if ($LocalBuildDir) {
     $LocalBuildDir = (Resolve-Path $LocalBuildDir).Path
-    $targetTag = "v2.3.1-local"
+    $targetTag = "v2.4.0-local"
     $localZip = Join-Path $LocalBuildDir "hpcm-win-x64.zip"
     if (-not (Test-Path $localZip)) { throw "Local release zip not found: $localZip" }
     Write-Step "Installing from local build: $LocalBuildDir"
@@ -86,14 +86,11 @@ if ($LocalBuildDir) {
     } else {
         "https://api.github.com/repos/$Repo/releases/tags/$Version"
     }
-    $headers = @{ "User-Agent" = "HPCM-Installer/2.3.1"; "Accept" = "application/vnd.github+json" }
+    $headers = @{ "User-Agent" = "HPCM-Installer/2.4.0"; "Accept" = "application/vnd.github+json" }
     $rel = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 30
     $targetTag = [string]$rel.tag_name
     $zipAsset = $rel.assets | Where-Object { $_.name -eq "hpcm-win-x64.zip" } | Select-Object -First 1
     $modelAsset = $rel.assets | Where-Object { $_.name -eq $DefaultModelName } | Select-Object -First 1
-    if (-not $modelAsset) {
-        $modelAsset = $rel.assets | Where-Object { $_.name -eq "General-v1.hpcmq" } | Select-Object -First 1
-    }
     if (-not $zipAsset) { throw "Release $targetTag is missing hpcm-win-x64.zip asset." }
     $zipUrl = $zipAsset.browser_download_url
     if ($modelAsset) {
@@ -175,9 +172,10 @@ if (-not (Test-Path $UninstPath)) {
     }
 }
 
-# Download default quantized model (HPCM-v2.hpcmq) if not installed yet
+# Download or refresh the single default quantized model (HPCM.hpcmq)
 $dstDefaultModel = Join-Path $ModelsDir $modelFileName
-if (-not $SkipModel -and (-not (Test-Path $dstDefaultModel))) {
+$needModel = (-not (Test-Path $dstDefaultModel)) -or ($needBinaryInstall -and ($installedVer -ne $targetTag)) -or $Force
+if (-not $SkipModel -and $needModel) {
     if ($LocalBuildDir) {
         $searchRoots = @(
             $LocalBuildDir,
@@ -191,20 +189,28 @@ if (-not $SkipModel -and (-not (Test-Path $dstDefaultModel))) {
             }
         }
         if ($localModel) {
-            Write-Step "Copying default quantized model $($localModel.Name) (~87 MB)..."
+            Write-Step "Installing quantized model $($localModel.Name) (~87 MB)..."
             Copy-Item -Force $localModel.FullName $dstDefaultModel
-            Write-Ok "Installed default model: $($localModel.Name)"
+            Write-Ok "Installed model: $($localModel.Name)"
         }
     } elseif ($modelUrl) {
-        Write-Step "Downloading default quantized model $modelFileName (~87 MB, 4x smaller than PyTorch FP32)..."
+        Write-Step "Downloading quantized model $modelFileName (~87 MB, 4x smaller than PyTorch FP32)..."
         Invoke-WebRequest -Uri $modelUrl -OutFile $dstDefaultModel -UseBasicParsing
         Write-Ok "Downloaded $modelFileName"
     } else {
-        Write-Warn "No default .hpcmq model asset found. Place any .hpcmq model in $ModelsDir."
+        Write-Warn "Default model asset $modelFileName was not found in release $targetTag."
+    }
+    # Remove retired legacy default models so only the active HPCM.hpcmq model remains
+    if (Test-Path $dstDefaultModel) {
+        foreach ($oldName in @("HPCM-v2.hpcmq", "General-v1.hpcmq", "Cat-FINAL.hpcmq")) {
+            $oldPath = Join-Path $ModelsDir $oldName
+            if (($oldName -ine $modelFileName) -and (Test-Path $oldPath)) {
+                Remove-Item -Force $oldPath -ErrorAction SilentlyContinue
+            }
+        }
     }
 } else {
-    $existingModels = @(Get-ChildItem -Path $ModelsDir -Filter "*.hpcmq" -ErrorAction SilentlyContinue)
-    Write-Ok "Found $($existingModels.Count) quantized model(s) in $ModelsDir"
+    Write-Ok "Model ready: $modelFileName"
 }
 
 # Grant ALL APPLICATION PACKAGES (Windows 11 Photos AppContainer sandbox) Read & Execute access!
@@ -442,7 +448,7 @@ try {
     $sc = $ws.CreateShortcut((Join-Path $startMenu "HPCM.lnk"))
     $sc.TargetPath = $guiExe
     $sc.WorkingDirectory = $BinDir
-    $sc.Description = "HPCM v2.3 Neural Image Codec"
+    $sc.Description = "HPCM v2.4 Neural Image Codec"
     $sc.Save()
     Write-Ok "Created Start Menu shortcut (HPCM)"
 } catch {}

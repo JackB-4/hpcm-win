@@ -44,7 +44,6 @@ static constexpr const wchar_t* PHOTOS_PROGID = L"AppX43hnxtbyyps62jhe9sqpdzxn17
 enum ControlIds : int {
     ID_EDIT_INPUT    = 101,
     ID_BTN_BROWSE_IN = 102,
-    ID_COMBO_MODEL   = 103,
     ID_COMBO_DEVICE  = 104,
     ID_CHK_THUMB     = 105,
     ID_BTN_ENCODE    = 106,
@@ -60,9 +59,8 @@ static constexpr UINT WM_APP_LOG = WM_APP + 1;
 static constexpr UINT WM_APP_DONE = WM_APP + 2;
 
 HWND g_hwnd = nullptr;
-HWND g_edIn, g_cbModel, g_cbDev, g_chkThumb, g_edLog, g_status;
+HWND g_edIn, g_cbDev, g_chkThumb, g_edLog, g_status;
 HFONT g_font = nullptr, g_fontBold = nullptr;
-std::vector<std::wstring> g_modelPaths;
 HpcmContext* g_ctx = nullptr;
 std::string g_loadedModel;
 HpcmDevice g_loadedDev = HPCM_DEVICE_AUTO;
@@ -112,7 +110,8 @@ std::string find_model_for_hash(uint64_t required_hash) {
                 std::wstring stem = ent.path().stem().wstring();
                 for (auto& c : stem) c = (wchar_t)towlower(c);
                 int rank = 1;
-                if (stem.find(L"hpcm-v2") != std::wstring::npos) rank = 3;
+                if (stem == L"hpcm") rank = 4;
+                else if (stem.find(L"hpcm") != std::wstring::npos) rank = 3;
                 else if (stem.find(L"general") != std::wstring::npos) rank = 2;
                 if (rank > best_rank) { best_rank = rank; fallback = u8; }
             }
@@ -448,38 +447,6 @@ void append_log(const std::wstring& msg) {
     SendMessageW(g_edLog, EM_REPLACESEL, FALSE, (LPARAM)line.c_str());
 }
 
-void scan_models() {
-    g_modelPaths.clear();
-    SendMessageW(g_cbModel, CB_RESETCONTENT, 0, 0);
-    std::vector<fs::path> dirs = {
-        fs::path(get_local_appdata_hpcm()) / L"models",
-        fs::path(get_exe_dir()) / L"models",
-        fs::path(get_exe_dir()),
-    };
-    int default_idx = 0;
-    int best_rank = -1;
-    for (const auto& d : dirs) {
-        std::error_code ec;
-        if (d.empty() || !fs::exists(d, ec)) continue;
-        for (auto& ent : fs::directory_iterator(d, ec)) {
-            if (!ent.is_regular_file(ec)) continue;
-            auto ext = ent.path().extension().wstring();
-            for (auto& c : ext) c = (wchar_t)towlower(c);
-            if (ext != L".hpcmq") continue;
-            int idx = (int)g_modelPaths.size();
-            g_modelPaths.push_back(ent.path().wstring());
-            SendMessageW(g_cbModel, CB_ADDSTRING, 0, (LPARAM)ent.path().filename().c_str());
-            std::wstring stem = ent.path().stem().wstring();
-            for (auto& c : stem) c = (wchar_t)towlower(c);
-            int rank = 1;
-            if (stem.find(L"hpcm-v2") != std::wstring::npos) rank = 3;
-            else if (stem.find(L"general") != std::wstring::npos) rank = 2;
-            if (rank > best_rank) { best_rank = rank; default_idx = idx; }
-        }
-    }
-    if (!g_modelPaths.empty()) SendMessageW(g_cbModel, CB_SETCURSEL, default_idx, 0);
-}
-
 HpcmDevice selected_device() {
     int idx = (int)SendMessageW(g_cbDev, CB_GETCURSEL, 0, 0);
     if (idx == 1) return HPCM_DEVICE_GPU;
@@ -489,10 +456,8 @@ HpcmDevice selected_device() {
     return HPCM_DEVICE_AUTO;
 }
 
-std::string selected_model_utf8() {
-    int idx = (int)SendMessageW(g_cbModel, CB_GETCURSEL, 0, 0);
-    if (idx >= 0 && idx < (int)g_modelPaths.size()) return hpcm::wide_to_utf8(g_modelPaths[idx]);
-    return "";
+std::string default_model_utf8(uint64_t required_hash = 0) {
+    return find_model_for_hash(required_hash);
 }
 
 std::wstring get_input_path() {
@@ -510,9 +475,9 @@ void run_encode(bool /*unused*/) {
         MessageBoxW(g_hwnd, L"Please choose or drag-and-drop an input image first.", L"HPCM", MB_ICONINFORMATION);
         return;
     }
-    std::string mp = selected_model_utf8();
+    std::string mp = default_model_utf8(0);
     if (mp.empty()) {
-        MessageBoxW(g_hwnd, L"No .hpcmq model found in %LOCALAPPDATA%\\HPCM\\models.", L"HPCM", MB_ICONWARNING);
+        MessageBoxW(g_hwnd, L"HPCM.hpcmq model not found in %LOCALAPPDATA%\\HPCM\\models. Run `hpcm update` to restore it.", L"HPCM", MB_ICONWARNING);
         return;
     }
     HpcmDevice dev = selected_device();
@@ -560,7 +525,13 @@ void run_decode(bool open_after) {
         MessageBoxW(g_hwnd, L"Please choose or drag-and-drop a .hpcm file first.", L"HPCM", MB_ICONINFORMATION);
         return;
     }
-    std::string mp = selected_model_utf8();
+    HpcmFileInfo info = {};
+    uint64_t req_hash = (hpcm_probe_file(hpcm::wide_to_utf8(in_w).c_str(), &info) == 0) ? info.model_hash : 0;
+    std::string mp = default_model_utf8(req_hash);
+    if (mp.empty()) {
+        MessageBoxW(g_hwnd, L"HPCM.hpcmq model not found in %LOCALAPPDATA%\\HPCM\\models. Run `hpcm update` to restore it.", L"HPCM", MB_ICONWARNING);
+        return;
+    }
     HpcmDevice dev = selected_device();
     fs::path out_p = open_after
         ? (fs::temp_directory_path() / (fs::path(in_w).stem().wstring() + L"_decoded.png"))
@@ -608,15 +579,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return c;
         };
 
-        mk(L"STATIC", L"HPCM v2.3  —  Neural Image Codec (CUDA / D3D12 GPU + Multi-ISA CPU)", 0, 16, 12, 600, 28, 0, true);
+        mk(L"STATIC", L"HPCM v2.4  —  Neural Image Codec (CUDA / D3D12 GPU + Multi-ISA CPU)", 0, 16, 12, 600, 28, 0, true);
         mk(L"STATIC", L"Input image or .hpcm (drag & drop supported):", 0, 16, 50, 360, 20, 0);
         g_edIn = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 16, 72, 500, 26, ID_EDIT_INPUT);
         mk(L"BUTTON", L"Browse...", BS_PUSHBUTTON, 526, 71, 90, 28, ID_BTN_BROWSE_IN);
 
-        mk(L"STATIC", L"Model (.hpcmq):", 0, 16, 112, 120, 20, 0);
-        g_cbModel = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 130, 108, 220, 200, ID_COMBO_MODEL);
-        mk(L"STATIC", L"Device:", 0, 360, 112, 55, 20, 0);
-        g_cbDev = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 418, 108, 198, 160, ID_COMBO_DEVICE);
+        mk(L"STATIC", L"Device:", 0, 16, 112, 60, 20, 0);
+        g_cbDev = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 82, 108, 534, 160, ID_COMBO_DEVICE);
         SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"Auto (CUDA -> D3D12 -> CPU)");
         SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"GPU (Auto: CUDA / D3D12)");
         SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"GPU (NVIDIA CUDA PTX)");
@@ -637,8 +606,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_status = mk(L"STATIC", L"Ready. Rename image.png <-> image.hpcm or double-click to open in Windows Photos.", 0, 16, 410, 600, 22, ID_STATUS);
 
         DragAcceptFiles(hwnd, TRUE);
-        scan_models();
-        append_log(L"HPCM v2.3.1 ready. Drop any PNG/JPG/WebP or .hpcm file, or rename files directly in Explorer.");
+        append_log(L"HPCM v2.4.0 ready. Drop any PNG/JPG/WebP or .hpcm file, or rename files directly in Explorer.");
         return 0;
     }
     case WM_DROPFILES: {
@@ -675,13 +643,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int ans = MessageBoxW(
                 hwnd,
                 L"Uninstall HPCM Win completely?\n\n"
-                L"Click YES to remove HPCM Win AND all downloaded models.\n"
-                L"Click NO to remove HPCM Win but keep your .hpcmq models.\n"
-                L"Click CANCEL to abort.",
+                L"This removes HPCM Win, the Windows Photos extension, rename watcher, and the downloaded model.",
                 L"Uninstall HPCM Win",
-                MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3);
-            if (ans == IDYES || ans == IDNO) {
-                bool keep_models = (ans == IDNO);
+                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+            if (ans == IDOK) {
                 DWORD pid = GetCurrentProcessId();
                 fs::path app_root = fs::path(get_local_appdata_hpcm());
                 fs::path src_ps1 = app_root / L"uninstall.ps1";
@@ -692,12 +657,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (fs::exists(src_ps1, ec) && fs::copy_file(src_ps1, tmp_ps1, fs::copy_options::overwrite_existing, ec)) {
                     args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + tmp_ps1.wstring() +
                            L"\" -Yes -SelfDelete -WaitPid " + std::to_wstring(pid);
-                    if (keep_models) args += L" -KeepModels";
                 } else {
                     args = L"-NoProfile -ExecutionPolicy Bypass -Command \"& { $s = irm 'https://raw.githubusercontent.com/JackB-4/hpcm-win/main/uninstall.ps1'; & ([scriptblock]::Create($s)) -Yes -WaitPid " +
-                           std::to_wstring(pid);
-                    if (keep_models) args += L" -KeepModels";
-                    args += L" }\"";
+                           std::to_wstring(pid) + L" }\"";
                 }
                 ShellExecuteW(nullptr, L"open", L"powershell.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
                 DestroyWindow(hwnd);
@@ -781,7 +743,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     RegisterClassExW(&wc);
 
     g_hwnd = CreateWindowExW(
-        0, L"HPCMGuiWindow", L"HPCM v2.3 — Neural Image Codec",
+        0, L"HPCMGuiWindow", L"HPCM v2.4 — Neural Image Codec",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 650, 480, nullptr, nullptr, hInst, nullptr);
 

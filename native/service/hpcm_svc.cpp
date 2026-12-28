@@ -117,7 +117,8 @@ struct ModelCatalog {
                     by_hash[hdr.model_hash] = u8;
                     std::wstring stem = to_lower_w(ent.path().stem().wstring());
                     int rank = 1;
-                    if (stem.find(L"hpcm-v2") != std::wstring::npos) rank = 3;
+                    if (stem == L"hpcm") rank = 4;
+                    else if (stem.find(L"hpcm") != std::wstring::npos) rank = 3;
                     else if (stem.find(L"general") != std::wstring::npos) rank = 2;
                     if (rank > best_rank) {
                         best_rank = rank;
