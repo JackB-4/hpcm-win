@@ -102,6 +102,8 @@ public:
                     }
                     vendor_id_ = desc.VendorId;
                     if (std::getenv("HPCM_FORCE_IGPU")) is_uma_ = true;
+                    if (std::getenv("HPCM_FORCE_TILE_G")) force_tile_g_ = true;
+                    if (std::getenv("HPCM_FORCE_GPU_OOM")) force_oom_ = true;
                     if (const char* et = std::getenv("HPCM_D3D12_TILE")) {
                         if (std::strcmp(et, "64") == 0) force_tile_ = 64;
                         else if (std::strcmp(et, "128") == 0) force_tile_ = 128;
@@ -201,12 +203,52 @@ public:
         WaitForSingleObject(fence_ev_, INFINITE);
     }
 
+    static inline uint32_t calc_band_hy(uint32_t Hy, uint32_t Wp, uint64_t max_band_px, uint32_t halo_ly, bool force_tile) {
+        if (force_tile) {
+            uint32_t b = std::max(4u, std::min(Hy / 2u, 16u));
+            b = std::max(4u, (b / 4u) * 4u);
+            return std::min(Hy, b);
+        }
+        uint64_t total_hy = max_band_px / (16ull * std::max(1u, Wp));
+        uint32_t pad2 = 2u * halo_ly;
+        uint32_t out_hy = (total_hy > pad2 + 4ull) ? (uint32_t)(total_hy - pad2) : 4u;
+        out_hy = std::max(4u, (out_hy / 4u) * 4u);
+        return std::min(Hy, out_hy);
+    }
+
+    void release_all_scratch() {
+        flush_and_wait();
+        auto rel = [&](GpuBuf& b) {
+            if (b.res) {
+                if (b.mapped) { b.res->Unmap(0, nullptr); b.mapped = nullptr; }
+                b.res.Reset();
+            }
+            b.bytes = 0; b.va = 0; b.mapped = nullptr;
+        };
+        rel(staging_up_); rel(staging_rb_);
+        rel(q_i8_buf_);   rel(q_sc_buf_);   rel(q_mn_buf_);
+        rel(pack_buf_);   rel(tmp_n1_buf_); rel(tmp2_buf_);
+        rel(rgb_in_buf_); rel(rgba_out_buf_);
+        rel(buf_a_);      rel(buf_b_);      rel(y_gpu_);
+        rel(y_s2_g_);     rel(y_s1_g_);     rel(common_g_);
+        rel(attn_q_);     rel(attn_k_);     rel(attn_v_);    rel(attn_o_);
+        rel(ctx_next_g_); rel(ctx_out_g_);  rel(ctx_new_g_);
+        rel(yhat_g_);     rel(yhat_s1_g_);  rel(yhat_s2_g_);
+        rel(enc_yq_g_);   rel(enc_sidx_g_); rel(dec_sidx_g_); rel(dec_yq_g_);
+        retired_.clear();
+        std::vector<int16_t>().swap(h_yq_);
+        std::vector<uint8_t>().swap(h_sidx_);
+        up_cursor_ = 0;
+        oom_ = false;
+    }
+
     bool alloc_buf(GpuBuf& b, uint64_t bytes, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
         uint64_t sz = align256(std::max<uint64_t>(bytes, 256));
         if (b.res && b.bytes >= sz) return true;
         if (b.res) {
             if (b.mapped) { b.res->Unmap(0, nullptr); b.mapped = nullptr; }
             retired_.push_back(b.res);
+            b.res.Reset(); b.bytes = 0; b.va = 0;
         }
         D3D12_HEAP_PROPERTIES hp = {}; hp.Type = heap;
         D3D12_RESOURCE_DESC rd = {};
@@ -215,20 +257,23 @@ public:
         rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         rd.Flags = flags;
         ComPtr<ID3D12Resource> res;
-        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&res)))) return false;
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&res)))) {
+            oom_ = true; return false;
+        }
         b.res = res; b.bytes = sz; b.va = res->GetGPUVirtualAddress(); b.mapped = nullptr;
         if (heap == D3D12_HEAP_TYPE_UPLOAD || heap == D3D12_HEAP_TYPE_READBACK) {
             void* p = nullptr;
             D3D12_RANGE rr = {0, 0};
-            if (SUCCEEDED(res->Map(0, (heap == D3D12_HEAP_TYPE_UPLOAD) ? &rr : nullptr, &p))) {
-                b.mapped = static_cast<uint8_t*>(p);
+            if (FAILED(res->Map(0, (heap == D3D12_HEAP_TYPE_UPLOAD) ? &rr : nullptr, &p)) || !p) {
+                b.res.Reset(); b.bytes = 0; b.va = 0; oom_ = true; return false;
             }
+            b.mapped = static_cast<uint8_t*>(p);
         }
         return true;
     }
 
     bool ensure_gpu_buf(GpuBuf& b, uint64_t bytes) {
-        if (bytes > 0x7FFFFF00ull) return false;
+        if (bytes > 0x7FFFFF00ull) { oom_ = true; return false; }
         return alloc_buf(b, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
 
@@ -265,11 +310,12 @@ public:
     }
 
     void upload_to_gpu(GpuBuf& dst, const void* data, uint64_t bytes) {
+        if (oom_ || bytes == 0) return;
         uint64_t aligned = align256(bytes);
         if (!staging_up_.res || up_cursor_ + aligned > staging_up_.bytes) {
             if (staging_up_.res && up_cursor_ > 0) flush_and_wait();
             uint64_t new_cap = std::max<uint64_t>(aligned, std::max<uint64_t>(staging_up_.bytes * 2, 32ull * 1024 * 1024));
-            alloc_buf(staging_up_, new_cap, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            if (!alloc_buf(staging_up_, new_cap, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)) return;
             up_cursor_ = 0;
         }
         uint64_t off = up_cursor_;
@@ -287,7 +333,8 @@ public:
 
     // Queue GPU->Readback copy + submit async (returns fence value to wait on while GPU keeps working!)
     uint64_t kickoff_readback(GpuBuf& src, uint64_t bytes) {
-        alloc_buf(staging_rb_, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (oom_) return 0;
+        if (!alloc_buf(staging_rb_, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)) return 0;
         D3D12_RESOURCE_BARRIER b0 = {};
         b0.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b0.Transition = {src.res.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -299,7 +346,9 @@ public:
     }
 
     void readback_from_gpu(GpuBuf& src, void* out_data, uint64_t bytes) {
+        if (oom_ || bytes == 0) return;
         uint64_t f = kickoff_readback(src, bytes);
+        if (f == 0) return;
         wait_for_fence(f);
         std::memcpy(out_data, staging_rb_.mapped, (size_t)bytes);
         retired_.clear();
@@ -470,9 +519,10 @@ public:
     // ---- Kernel Dispatch Primitives ----
 
     void dispatch_quant_act(D3D12_GPU_VIRTUAL_ADDRESS x_va, uint32_t M, uint32_t K_in, uint32_t K_pad, bool is_fp16 = false) {
-        ensure_gpu_buf(q_i8_buf_, (uint64_t)M * K_pad);
-        ensure_gpu_buf(q_sc_buf_, (uint64_t)M * 4u);
-        ensure_gpu_buf(q_mn_buf_, (uint64_t)M * 4u);
+        if (oom_) return;
+        if (!ensure_gpu_buf(q_i8_buf_, (uint64_t)M * K_pad) ||
+            !ensure_gpu_buf(q_sc_buf_, (uint64_t)M * 4u) ||
+            !ensure_gpu_buf(q_mn_buf_, (uint64_t)M * 4u)) return;
         uint32_t qp[12] = {M, K_in, K_pad / 4u, is_fp16 ? 1u : 0u};
         cmd_->SetPipelineState((K_in <= 512u) ? pso_q64_.Get() : pso_q256_.Get());
         cmd_->SetComputeRoot32BitConstants(0, 12, qp, 0);
@@ -487,7 +537,9 @@ public:
     void dispatch_gemm_prequant(uint32_t M, const GpuQLinear& W, D3D12_GPU_VIRTUAL_ADDRESS out_va,
                                 uint32_t flags = 0, D3D12_GPU_VIRTUAL_ADDRESS res_va = 0,
                                 D3D12_GPU_VIRTUAL_ADDRESS adp_va = 0,
-                                uint32_t out_stride = 0, uint32_t out_offset = 0) {
+                                uint32_t out_stride = 0, uint32_t out_offset = 0,
+                                uint32_t q_row_off = 0) {
+        if (oom_) return;
         uint32_t gp[12] = {M, W.N, W.K / 4u, flags, out_stride, out_offset};
         // Smart hardware-aware tile selection: 128x128 halves DRAM traffic on both dGPUs and DDR/LPDDR iGPUs
         // (verified +6.3% faster on Intel Arc 140V iGPU!), falling back to 64x64 on narrow N<=96 or tiny grids.
@@ -497,10 +549,10 @@ public:
                       ((W.N <= 96u) || (g128 < (is_uma_ ? 32u : 96u)));
         cmd_->SetPipelineState(use_64 ? pso_gemm64_.Get() : pso_gemm128_.Get());
         cmd_->SetComputeRoot32BitConstants(0, 12, gp, 0);
-        cmd_->SetComputeRootShaderResourceView(1, q_i8_buf_.va);
+        cmd_->SetComputeRootShaderResourceView(1, q_i8_buf_.va + (uint64_t)q_row_off * W.K);
         cmd_->SetComputeRootShaderResourceView(2, W.w_va);
-        cmd_->SetComputeRootShaderResourceView(3, q_sc_buf_.va);
-        cmd_->SetComputeRootShaderResourceView(4, q_mn_buf_.va);
+        cmd_->SetComputeRootShaderResourceView(3, q_sc_buf_.va + (uint64_t)q_row_off * 4u);
+        cmd_->SetComputeRootShaderResourceView(4, q_mn_buf_.va + (uint64_t)q_row_off * 4u);
         cmd_->SetComputeRootShaderResourceView(5, W.s_va);
         cmd_->SetComputeRootShaderResourceView(6, W.ws_va);
         cmd_->SetComputeRootShaderResourceView(7, W.b_va);
@@ -516,6 +568,7 @@ public:
                           D3D12_GPU_VIRTUAL_ADDRESS out_va, uint32_t flags = 0,
                           D3D12_GPU_VIRTUAL_ADDRESS res_va = 0, D3D12_GPU_VIRTUAL_ADDRESS adp_va = 0,
                           bool in_fp16 = false) {
+        if (oom_) return;
         dispatch_quant_act(x_va, M, W.K, W.K, in_fp16);
         dispatch_gemm_prequant(M, W, out_va, flags, res_va, adp_va);
     }
@@ -523,10 +576,11 @@ public:
     void dispatch_conv2x2_down(D3D12_GPU_VIRTUAL_ADDRESS in_va, uint32_t H, uint32_t W, uint32_t Cin,
                                const GpuQLinear& Wq, D3D12_GPU_VIRTUAL_ADDRESS out_va,
                                bool in_fp16, bool out_fp16) {
+        if (oom_) return;
         uint32_t M = (H / 2u) * (W / 2u);
-        ensure_gpu_buf(q_i8_buf_, (uint64_t)M * Wq.K);
-        ensure_gpu_buf(q_sc_buf_, (uint64_t)M * 4u);
-        ensure_gpu_buf(q_mn_buf_, (uint64_t)M * 4u);
+        if (!ensure_gpu_buf(q_i8_buf_, (uint64_t)M * Wq.K) ||
+            !ensure_gpu_buf(q_sc_buf_, (uint64_t)M * 4u) ||
+            !ensure_gpu_buf(q_mn_buf_, (uint64_t)M * 4u)) return;
         uint32_t p[12] = {H, W, Cin, in_fp16 ? 1u : 0u};
         cmd_->SetPipelineState(pso_pack2q_.Get());
         cmd_->SetComputeRoot32BitConstants(0, 12, p, 0);
@@ -542,10 +596,12 @@ public:
     void dispatch_deconv2x2_up(D3D12_GPU_VIRTUAL_ADDRESS in_va, uint32_t H, uint32_t W, uint32_t Cout,
                                const GpuQLinear& Wq, D3D12_GPU_VIRTUAL_ADDRESS out_va,
                                bool in_fp16, bool out_fp16) {
+        if (oom_) return;
         uint32_t M = H * W;
         uint64_t elem_sz = out_fp16 ? 2ull : 4ull;
-        ensure_gpu_buf(pack_buf_, (uint64_t)M * 4u * Cout * elem_sz);
+        if (!ensure_gpu_buf(pack_buf_, (uint64_t)M * 4u * Cout * elem_sz)) return;
         dispatch_qlinear(in_va, M, Wq, pack_buf_.va, out_fp16 ? 8u : 0u, 0, 0, in_fp16);
+        if (oom_) return;
         uint32_t total = M * 4u * (Cout / 4u);
         uint32_t p[12] = {H, W, Cout, out_fp16 ? 1u : 0u};
         cmd_->SetPipelineState(pso_unpack2_.Get());
@@ -625,11 +681,11 @@ public:
 
     // Fused DWConv3x3(960)+quant_act + fused (+Res)*Adapt epilogue (ZERO tmp1, ZERO mul_channel!)
     void dispatch_dwconv_rb(GpuBuf& x_buf, uint32_t H, uint32_t W, const GpuDWConvRB& rb, D3D12_GPU_VIRTUAL_ADDRESS post_mul_va = 0) {
+        if (oom_) return;
         uint32_t M = H * W;
-        ensure_gpu_buf(q_i8_buf_, (uint64_t)M * 960u);
-        ensure_gpu_buf(q_sc_buf_, (uint64_t)M * 4u);
-        ensure_gpu_buf(q_mn_buf_, (uint64_t)M * 4u);
-        ensure_gpu_buf(tmp2_buf_, (uint64_t)M * rb.c1.N * 4u);
+        if (!ensure_gpu_buf(q_i8_buf_, (uint64_t)M * 960u) ||
+            !ensure_gpu_buf(q_sc_buf_, (uint64_t)M * 4u) ||
+            !ensure_gpu_buf(q_mn_buf_, (uint64_t)M * 4u)) return;
 
         uint32_t dp[12] = {H, W};
         cmd_->SetPipelineState(pso_dw960q_.Get());
@@ -643,9 +699,50 @@ public:
         cmd_->Dispatch((W + 7u) / 8u, H, 1);
         uav_barrier();
 
-        dispatch_gemm_prequant(M, rb.c1, tmp2_buf_.va, 1u);
         uint32_t flags = post_mul_va ? (2u | 4u) : 2u;
-        dispatch_qlinear(tmp2_buf_.va, M, rb.c2, x_buf.va, flags, x_buf.va, post_mul_va, false);
+        if (M <= 65536u) {
+            if (!ensure_gpu_buf(tmp2_buf_, (uint64_t)M * rb.c1.N * 4u)) return;
+            dispatch_gemm_prequant(M, rb.c1, tmp2_buf_.va, 1u);
+            dispatch_qlinear(tmp2_buf_.va, M, rb.c2, x_buf.va, flags, x_buf.va, post_mul_va, false);
+        } else {
+            const uint32_t chunk_m = 65536u;
+            if (!ensure_gpu_buf(tmp2_buf_, (uint64_t)chunk_m * rb.c1.N * 4u)) return;
+            for (uint32_t m0 = 0; m0 < M && !oom_; m0 += chunk_m) {
+                uint32_t cm = std::min(chunk_m, M - m0);
+                dispatch_gemm_prequant(cm, rb.c1, tmp2_buf_.va, 1u, 0, 0, 0, 0, m0);
+                if (!ensure_gpu_buf(pack_buf_, (uint64_t)cm * rb.c2.K) ||
+                    !ensure_gpu_buf(attn_q_,   (uint64_t)cm * 4u) ||
+                    !ensure_gpu_buf(attn_k_,   (uint64_t)cm * 4u)) return;
+                uint32_t qp[12] = {cm, rb.c2.K, rb.c2.K / 4u, 0u};
+                cmd_->SetPipelineState(pso_q256_.Get());
+                cmd_->SetComputeRoot32BitConstants(0, 12, qp, 0);
+                cmd_->SetComputeRootShaderResourceView(1, tmp2_buf_.va);
+                cmd_->SetComputeRootUnorderedAccessView(10, pack_buf_.va);
+                cmd_->SetComputeRootUnorderedAccessView(11, attn_q_.va);
+                cmd_->SetComputeRootUnorderedAccessView(12, attn_k_.va);
+                cmd_->Dispatch(cm, 1, 1);
+                uav_barrier();
+
+                D3D12_GPU_VIRTUAL_ADDRESS x_va = x_buf.va + (uint64_t)m0 * 960u * 4u;
+                uint32_t gp[12] = {cm, rb.c2.N, rb.c2.K / 4u, flags, 0u, 0u};
+                bool use_64 = (force_tile_ == 64);
+                cmd_->SetPipelineState(use_64 ? pso_gemm64_.Get() : pso_gemm128_.Get());
+                cmd_->SetComputeRoot32BitConstants(0, 12, gp, 0);
+                cmd_->SetComputeRootShaderResourceView(1, pack_buf_.va);
+                cmd_->SetComputeRootShaderResourceView(2, rb.c2.w_va);
+                cmd_->SetComputeRootShaderResourceView(3, attn_q_.va);
+                cmd_->SetComputeRootShaderResourceView(4, attn_k_.va);
+                cmd_->SetComputeRootShaderResourceView(5, rb.c2.s_va);
+                cmd_->SetComputeRootShaderResourceView(6, rb.c2.ws_va);
+                cmd_->SetComputeRootShaderResourceView(7, rb.c2.b_va);
+                cmd_->SetComputeRootShaderResourceView(8, x_va);
+                cmd_->SetComputeRootShaderResourceView(9, post_mul_va ? post_mul_va : rb.c2.b_va);
+                cmd_->SetComputeRootUnorderedAccessView(10, x_va);
+                if (use_64) cmd_->Dispatch((rb.c2.N + 63u) / 64u, (cm + 63u) / 64u, 1);
+                else        cmd_->Dispatch((rb.c2.N + 127u) / 128u, (cm + 127u) / 128u, 1);
+                uav_barrier();
+            }
+        }
     }
 
     void dispatch_spatial_prior(GpuBuf& buf, uint32_t H, uint32_t W,
@@ -654,19 +751,20 @@ public:
                                 const GpuQLinear& out_conv,
                                 D3D12_GPU_VIRTUAL_ADDRESS adapt_va,
                                 GpuBuf& out_640) {
-        for (size_t k = 0; k < b1.size(); ++k) {
+        for (size_t k = 0; k < b1.size() && !oom_; ++k) {
             dispatch_dwconv_rb(buf, H, W, b1[k], (k + 1 == b1.size()) ? adapt_va : 0);
         }
-        for (size_t k = 0; k < b2.size(); ++k) {
+        for (size_t k = 0; k < b2.size() && !oom_; ++k) {
             dispatch_dwconv_rb(buf, H, W, b2[k], 0);
         }
-        dispatch_qlinear(buf.va, H * W, out_conv, out_640.va);
+        if (!oom_) dispatch_qlinear(buf.va, H * W, out_conv, out_640.va);
     }
 
     void dispatch_adaptor(GpuBuf& ctx640, GpuBuf& yhat320, uint32_t M, const GpuQLinear& adp, GpuBuf& out960) {
-        ensure_gpu_buf(q_i8_buf_, (uint64_t)M * 960u);
-        ensure_gpu_buf(q_sc_buf_, (uint64_t)M * 4u);
-        ensure_gpu_buf(q_mn_buf_, (uint64_t)M * 4u);
+        if (oom_) return;
+        if (!ensure_gpu_buf(q_i8_buf_, (uint64_t)M * 960u) ||
+            !ensure_gpu_buf(q_sc_buf_, (uint64_t)M * 4u) ||
+            !ensure_gpu_buf(q_mn_buf_, (uint64_t)M * 4u)) return;
         uint32_t p[12] = {M};
         cmd_->SetPipelineState(pso_cat960q_.Get());
         cmd_->SetComputeRoot32BitConstants(0, 12, p, 0);
@@ -682,38 +780,53 @@ public:
 
     void dispatch_cross_attn(GpuBuf& x_t, GpuBuf& h_prev, uint32_t H, uint32_t W,
                              const GpuCrossAttn& a, GpuBuf& h_out) {
+        if (oom_) return;
         uint32_t M = H * W;
-        uint64_t bytes = (uint64_t)M * a.C * 4u;
-        // Alias Q/K/V inside tmp2_buf_ (3 * M * 640 * 4) and O inside buf_a_ (M * 960 * 4) — saves 2 GB VRAM on 48 MP!
-        ensure_gpu_buf(tmp2_buf_, bytes * 3ull);
-        ensure_gpu_buf(buf_a_, bytes);
-        D3D12_GPU_VIRTUAL_ADDRESS va_q = tmp2_buf_.va;
-        D3D12_GPU_VIRTUAL_ADDRESS va_k = tmp2_buf_.va + bytes;
-        D3D12_GPU_VIRTUAL_ADDRESS va_v = tmp2_buf_.va + bytes * 2ull;
-        D3D12_GPU_VIRTUAL_ADDRESS va_o = buf_a_.va;
-
-        // Reuse quantized x_t for q & o, and quantized h_prev for k & v!
-        dispatch_quant_act(x_t.va, M, a.C, a.q.K, false);
-        dispatch_gemm_prequant(M, a.q, va_q);
-        dispatch_gemm_prequant(M, a.o, va_o);
-
-        dispatch_quant_act(h_prev.va, M, a.C, a.k.K, false);
-        dispatch_gemm_prequant(M, a.k, va_k);
-        dispatch_gemm_prequant(M, a.v, va_v);
-
         float inv_sqrt = 1.0f / std::sqrt(20.0f);
         uint32_t inv_bits = 0; std::memcpy(&inv_bits, &inv_sqrt, 4);
-        uint32_t ap[12] = {H, W, a.C, a.ws, a.heads, inv_bits};
-        uint32_t groups = (H / a.ws) * (W / a.ws) * a.heads;
-        cmd_->SetPipelineState(pso_attn_.Get());
-        cmd_->SetComputeRoot32BitConstants(0, 12, ap, 0);
-        cmd_->SetComputeRootShaderResourceView(1, va_q);
-        cmd_->SetComputeRootShaderResourceView(2, va_k);
-        cmd_->SetComputeRootShaderResourceView(3, va_v);
-        cmd_->SetComputeRootShaderResourceView(4, va_o);
-        cmd_->SetComputeRootUnorderedAccessView(10, h_out.va);
-        cmd_->Dispatch(groups, 1, 1);
-        uav_barrier();
+
+        auto run_attn_band = [&](uint32_t y0, uint32_t bh) {
+            uint32_t bm = bh * W;
+            uint64_t bytes = (uint64_t)bm * a.C * 4u;
+            uint64_t row_off = (uint64_t)y0 * W * a.C * 4u;
+            if (!ensure_gpu_buf(tmp2_buf_, bytes * 3ull) ||
+                !ensure_gpu_buf(buf_a_, bytes)) return;
+            D3D12_GPU_VIRTUAL_ADDRESS va_q = tmp2_buf_.va;
+            D3D12_GPU_VIRTUAL_ADDRESS va_k = tmp2_buf_.va + bytes;
+            D3D12_GPU_VIRTUAL_ADDRESS va_v = tmp2_buf_.va + bytes * 2ull;
+            D3D12_GPU_VIRTUAL_ADDRESS va_o = buf_a_.va;
+
+            dispatch_quant_act(x_t.va + row_off, bm, a.C, a.q.K, false);
+            dispatch_gemm_prequant(bm, a.q, va_q);
+            dispatch_gemm_prequant(bm, a.o, va_o);
+
+            dispatch_quant_act(h_prev.va + row_off, bm, a.C, a.k.K, false);
+            dispatch_gemm_prequant(bm, a.k, va_k);
+            dispatch_gemm_prequant(bm, a.v, va_v);
+            if (oom_) return;
+
+            uint32_t ap[12] = {bh, W, a.C, a.ws, a.heads, inv_bits};
+            uint32_t groups = (bh / a.ws) * (W / a.ws) * a.heads;
+            cmd_->SetPipelineState(pso_attn_.Get());
+            cmd_->SetComputeRoot32BitConstants(0, 12, ap, 0);
+            cmd_->SetComputeRootShaderResourceView(1, va_q);
+            cmd_->SetComputeRootShaderResourceView(2, va_k);
+            cmd_->SetComputeRootShaderResourceView(3, va_v);
+            cmd_->SetComputeRootShaderResourceView(4, va_o);
+            cmd_->SetComputeRootUnorderedAccessView(10, h_out.va + row_off);
+            cmd_->Dispatch(groups, 1, 1);
+            uav_barrier();
+        };
+
+        if (M <= 65536u) {
+            run_attn_band(0u, H);
+        } else {
+            uint32_t band_h = std::max(a.ws, (65536u / std::max(1u, W)) / a.ws * a.ws);
+            band_h = std::min(H, band_h);
+            for (uint32_t y0 = 0; y0 < H && !oom_; y0 += band_h) {
+                run_attn_band(y0, std::min(band_h, H - y0));
+            }
+        }
     }
 
     // ---- Subnetworks on GPU ----
@@ -721,67 +834,161 @@ public:
     bool gpu_g_a(const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t stride, uint32_t Hp, uint32_t Wp, std::string& err) {
         const bool prog = has_progress_cb();
         const bool huge = ((uint64_t)Hp * Wp >= 10000000ull);
-        auto stage_sync = [&](int32_t pm, int32_t cap, const char* lbl) -> bool {
-            if (prog || huge) flush_and_wait();
-            if (prog && !report_progress(pm, cap, lbl)) { err = "Cancelled by user"; return false; }
-            return true;
-        };
-
+        const bool use_tiled = ((uint64_t)Hp * Wp > 22000000ull) || force_tile_g_;
         uint32_t pad_l = (Wp - w) / 2u, pad_t = (Hp - h) / 2u;
-        uint64_t rgb_bytes = (uint64_t)h * stride;
-        if (!ensure_gpu_buf(rgb_in_buf_, rgb_bytes)) { err = "GPU out of memory for input buffer"; return false; }
-        upload_to_gpu(rgb_in_buf_, rgb, rgb_bytes);
 
-        uint32_t h1 = Hp / 2u, w1 = Wp / 2u;
-        if (!ensure_gpu_buf(buf_b_, (uint64_t)h1 * w1 * 96u * 2u)) { err = "GPU out of memory in g_a stage 1"; return false; }
-        {
-            uint32_t p[12] = {w, h, stride, Wp, Hp, pad_l, pad_t};
-            cmd_->SetPipelineState(pso_conv4_.Get());
-            cmd_->SetComputeRoot32BitConstants(0, 12, p, 0);
-            cmd_->SetComputeRootShaderResourceView(1, rgb_in_buf_.va);
-            cmd_->SetComputeRootShaderResourceView(2, ga_c0_w_va_);
-            cmd_->SetComputeRootShaderResourceView(3, ga_c0_b_va_);
-            cmd_->SetComputeRootUnorderedAccessView(10, buf_b_.va);
-            cmd_->Dispatch((w1 + 3u) / 4u, h1, 1);
-            uav_barrier();
-        }
-        if (!dispatch_pconv_rb(buf_b_, h1, w1, ga_rb0_, true, prog, huge)) {
-            flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_a rb0"; return false;
-        }
-        if (huge && !stage_sync(70, 135, "Analyzing image (1 of 4)...")) return false;
-        if (!dispatch_pconv_rb(buf_b_, h1, w1, ga_rb1_, true, prog, huge)) {
-            flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_a rb1"; return false;
-        }
-        if (!stage_sync(135, 240, "Analyzing image (2 of 4)...")) return false;
+        if (!use_tiled) {
+            auto stage_sync = [&](int32_t pm, int32_t cap, const char* lbl) -> bool {
+                if (prog || huge) flush_and_wait();
+                if (prog && !report_progress(pm, cap, lbl)) { err = "Cancelled by user"; return false; }
+                return true;
+            };
 
-        uint32_t h2 = h1 / 2u, w2 = w1 / 2u;
-        if (!ensure_gpu_buf(buf_a_, (uint64_t)h2 * w2 * 192u * 2u)) { err = "GPU out of memory in g_a stage 2"; return false; }
-        dispatch_conv2x2_down(buf_b_.va, h1, w1, 96u, ga_d1_, buf_a_.va, true, true);
-        if (!dispatch_pconv_rb(buf_a_, h2, w2, ga_rb2_, true, prog, huge) ||
-            !dispatch_pconv_rb(buf_a_, h2, w2, ga_rb3_, true, prog, huge)) {
-            flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_a stage 2"; return false;
-        }
-        if (!stage_sync(240, 295, "Analyzing image (3 of 4)...")) return false;
+            uint64_t rgb_bytes = (uint64_t)h * stride;
+            if (!ensure_gpu_buf(rgb_in_buf_, rgb_bytes)) { err = "GPU_OOM: input buffer"; return false; }
+            upload_to_gpu(rgb_in_buf_, rgb, rgb_bytes);
 
-        uint32_t h3 = h2 / 2u, w3 = w2 / 2u;
-        if (!ensure_gpu_buf(buf_b_, (uint64_t)h3 * w3 * 384u * 2u)) { err = "GPU out of memory in g_a stage 3"; return false; }
-        dispatch_conv2x2_down(buf_a_.va, h2, w2, 192u, ga_d2_, buf_b_.va, true, true);
-        for (size_t k = 0; k < ga_rbm_.size(); ++k) {
-            if (!dispatch_pconv_rb(buf_b_, h3, w3, ga_rbm_[k], true, prog, huge)) {
-                flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_a stage 3"; return false;
+            uint32_t h1 = Hp / 2u, w1 = Wp / 2u;
+            if (oom_ || !ensure_gpu_buf(buf_b_, (uint64_t)h1 * w1 * 96u * 2u)) { err = "GPU_OOM: g_a stage 1"; return false; }
+            {
+                uint32_t p[12] = {w, h, stride, Wp, Hp, pad_l, pad_t};
+                cmd_->SetPipelineState(pso_conv4_.Get());
+                cmd_->SetComputeRoot32BitConstants(0, 12, p, 0);
+                cmd_->SetComputeRootShaderResourceView(1, rgb_in_buf_.va);
+                cmd_->SetComputeRootShaderResourceView(2, ga_c0_w_va_);
+                cmd_->SetComputeRootShaderResourceView(3, ga_c0_b_va_);
+                cmd_->SetComputeRootUnorderedAccessView(10, buf_b_.va);
+                cmd_->Dispatch((w1 + 3u) / 4u, h1, 1);
+                uav_barrier();
             }
-            if (k == 1 && !stage_sync(295, 350, "Analyzing image (4 of 4)...")) return false;
+            if (!dispatch_pconv_rb(buf_b_, h1, w1, ga_rb0_, true, prog, huge)) {
+                flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: g_a rb0"; return false;
+            }
+            if (huge && !stage_sync(70, 135, "Analyzing image (1 of 4)...")) return false;
+            if (!dispatch_pconv_rb(buf_b_, h1, w1, ga_rb1_, true, prog, huge)) {
+                flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: g_a rb1"; return false;
+            }
+            if (!stage_sync(135, 240, "Analyzing image (2 of 4)...")) return false;
+
+            uint32_t h2 = h1 / 2u, w2 = w1 / 2u;
+            if (!ensure_gpu_buf(buf_a_, (uint64_t)h2 * w2 * 192u * 2u)) { err = "GPU_OOM: g_a stage 2"; return false; }
+            dispatch_conv2x2_down(buf_b_.va, h1, w1, 96u, ga_d1_, buf_a_.va, true, true);
+            if (oom_ || !dispatch_pconv_rb(buf_a_, h2, w2, ga_rb2_, true, prog, huge) ||
+                !dispatch_pconv_rb(buf_a_, h2, w2, ga_rb3_, true, prog, huge)) {
+                flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: g_a stage 2"; return false;
+            }
+            if (!stage_sync(240, 295, "Analyzing image (3 of 4)...")) return false;
+
+            uint32_t h3 = h2 / 2u, w3 = w2 / 2u;
+            if (!ensure_gpu_buf(buf_b_, (uint64_t)h3 * w3 * 384u * 2u)) { err = "GPU_OOM: g_a stage 3"; return false; }
+            dispatch_conv2x2_down(buf_a_.va, h2, w2, 192u, ga_d2_, buf_b_.va, true, true);
+            for (size_t k = 0; k < ga_rbm_.size(); ++k) {
+                if (oom_ || !dispatch_pconv_rb(buf_b_, h3, w3, ga_rbm_[k], true, prog, huge)) {
+                    flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: g_a stage 3"; return false;
+                }
+                if (k == 1 && !stage_sync(295, 350, "Analyzing image (4 of 4)...")) return false;
+            }
+
+            uint32_t h4 = h3 / 2u, w4 = w3 / 2u;
+            if (!ensure_gpu_buf(y_gpu_, (uint64_t)h4 * w4 * 320u * 4u)) { err = "GPU_OOM: latent buffer"; return false; }
+            dispatch_conv2x2_down(buf_b_.va, h3, w3, 384u, ga_d3_, y_gpu_.va, true, false);
+            if (oom_) { err = "GPU_OOM: g_a stage 4"; return false; }
+            return true;
         }
 
-        uint32_t h4 = h3 / 2u, w4 = w3 / 2u;
-        if (!ensure_gpu_buf(y_gpu_, (uint64_t)h4 * w4 * 320u * 4u)) { err = "GPU out of memory for latent buffer"; return false; }
-        dispatch_conv2x2_down(buf_b_.va, h3, w3, 384u, ga_d3_, y_gpu_.va, true, false);
+        // Exact bit-identical band-tiled g_a (±4 latent row = ±64 px halo, caps VRAM < 1 GiB even on 100+ MP!)
+        uint32_t Hy = Hp / 16u, Wy = Wp / 16u;
+        if (!ensure_gpu_buf(y_gpu_, (uint64_t)Hy * Wy * 320u * 4u)) { err = "GPU_OOM: latent buffer"; return false; }
+        const uint32_t HALO_LY = (uint32_t)((m_.hdr.g_mid_blocks + 3u) / 2u) + 1u;
+        uint32_t band_Hy = calc_band_hy(Hy, Wp, 16000000ull, HALO_LY, force_tile_g_);
+        uint32_t num_bands = (Hy + band_Hy - 1u) / band_Hy;
+
+        for (uint32_t bi = 0; bi < num_bands; ++bi) {
+            uint32_t ly0 = bi * band_Hy;
+            uint32_t ly1 = std::min(Hy, ly0 + band_Hy);
+            uint32_t top_lh = (ly0 > 0u) ? std::min(ly0, HALO_LY) : 0u;
+            uint32_t bot_lh = (ly1 < Hy) ? std::min(Hy - ly1, HALO_LY) : 0u;
+            uint32_t in_y0 = (ly0 - top_lh) * 16u;
+            uint32_t in_y1 = (ly1 + bot_lh) * 16u;
+            uint32_t bHp = in_y1 - in_y0;
+            uint32_t bh1 = bHp / 2u, w1 = Wp / 2u;
+            uint32_t bh2 = bh1 / 2u, w2 = w1 / 2u;
+            uint32_t bh3 = bh2 / 2u, w3 = w2 / 2u;
+            uint32_t bHy = bh3 / 2u;
+
+            if (prog) {
+                char lbl[64];
+                std::snprintf(lbl, sizeof(lbl), "Analyzing image (%u of %u)...", bi + 1u, num_bands);
+                int32_t pm  = 1 + (int32_t)((349ull * bi) / num_bands);
+                int32_t cap = 1 + (int32_t)((349ull * (bi + 1u)) / num_bands);
+                if (!report_progress(pm, cap, lbl)) { err = "Cancelled by user"; return false; }
+            }
+
+            int rgb_y0 = std::clamp((int)in_y0 - (int)pad_t, 0, (int)h);
+            int rgb_y1 = std::clamp((int)in_y1 - (int)pad_t + 2, rgb_y0, (int)h);
+            uint32_t band_h_rgb = (uint32_t)(rgb_y1 - rgb_y0);
+            uint32_t band_pad_t = (band_h_rgb > 0u) ? (uint32_t)((int)pad_t + rgb_y0 - (int)in_y0) : 0u;
+            uint64_t rgb_bytes  = std::max<uint64_t>(256ull, (uint64_t)band_h_rgb * stride);
+            if (!ensure_gpu_buf(rgb_in_buf_, rgb_bytes)) { err = "GPU_OOM: tiled input buffer"; return false; }
+            if (band_h_rgb > 0u) upload_to_gpu(rgb_in_buf_, rgb + (size_t)rgb_y0 * stride, (uint64_t)band_h_rgb * stride);
+
+            if (oom_ || !ensure_gpu_buf(buf_b_, (uint64_t)bh1 * w1 * 96u * 2u)) { err = "GPU_OOM: tiled g_a stage 1"; return false; }
+            {
+                uint32_t p[12] = {w, band_h_rgb, stride, Wp, bHp, pad_l, band_pad_t};
+                cmd_->SetPipelineState(pso_conv4_.Get());
+                cmd_->SetComputeRoot32BitConstants(0, 12, p, 0);
+                cmd_->SetComputeRootShaderResourceView(1, rgb_in_buf_.va);
+                cmd_->SetComputeRootShaderResourceView(2, ga_c0_w_va_);
+                cmd_->SetComputeRootShaderResourceView(3, ga_c0_b_va_);
+                cmd_->SetComputeRootUnorderedAccessView(10, buf_b_.va);
+                cmd_->Dispatch((w1 + 3u) / 4u, bh1, 1);
+                uav_barrier();
+            }
+            if (!dispatch_pconv_rb(buf_b_, bh1, w1, ga_rb0_, true, prog, true) ||
+                !dispatch_pconv_rb(buf_b_, bh1, w1, ga_rb1_, true, prog, true)) {
+                flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: tiled g_a stage 1"; return false;
+            }
+
+            if (!ensure_gpu_buf(buf_a_, (uint64_t)bh2 * w2 * 192u * 2u)) { err = "GPU_OOM: tiled g_a stage 2"; return false; }
+            dispatch_conv2x2_down(buf_b_.va, bh1, w1, 96u, ga_d1_, buf_a_.va, true, true);
+            if (oom_ || !dispatch_pconv_rb(buf_a_, bh2, w2, ga_rb2_, true, prog, true) ||
+                !dispatch_pconv_rb(buf_a_, bh2, w2, ga_rb3_, true, prog, true)) {
+                flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: tiled g_a stage 2"; return false;
+            }
+
+            if (!ensure_gpu_buf(buf_b_, (uint64_t)bh3 * w3 * 384u * 2u)) { err = "GPU_OOM: tiled g_a stage 3"; return false; }
+            dispatch_conv2x2_down(buf_a_.va, bh2, w2, 192u, ga_d2_, buf_b_.va, true, true);
+            for (size_t k = 0; k < ga_rbm_.size(); ++k) {
+                if (oom_ || !dispatch_pconv_rb(buf_b_, bh3, w3, ga_rbm_[k], true, prog, true)) {
+                    flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: tiled g_a stage 3"; return false;
+                }
+            }
+
+            if (!ensure_gpu_buf(buf_a_, (uint64_t)bHy * Wy * 320u * 4u)) { err = "GPU_OOM: tiled g_a stage 4"; return false; }
+            dispatch_conv2x2_down(buf_b_.va, bh3, w3, 384u, ga_d3_, buf_a_.va, true, false);
+            if (oom_) { err = "GPU_OOM: tiled g_a stage 4"; return false; }
+
+            D3D12_RESOURCE_BARRIER bs[2] = {};
+            bs[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bs[0].Transition = {buf_a_.res.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            bs[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bs[1].Transition = {y_gpu_.res.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST};
+            cmd_->ResourceBarrier(2, bs);
+            cmd_->CopyBufferRegion(y_gpu_.res.Get(), (uint64_t)ly0 * Wy * 320u * 4u,
+                                   buf_a_.res.Get(), (uint64_t)top_lh * Wy * 320u * 4u,
+                                   (uint64_t)(ly1 - ly0) * Wy * 320u * 4u);
+            bs[0].Transition = {buf_a_.res.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            bs[1].Transition = {y_gpu_.res.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            cmd_->ResourceBarrier(2, bs);
+            flush_and_wait();
+        }
         return true;
     }
 
     void gpu_h_a(uint32_t Hy, uint32_t Wy, std::vector<float>& z_cpu) {
+        if (oom_) return;
         uint64_t y_bytes = (uint64_t)Hy * Wy * 320u * 4u;
-        ensure_gpu_buf(buf_a_, y_bytes);
+        if (!ensure_gpu_buf(buf_a_, y_bytes)) return;
         D3D12_RESOURCE_BARRIER bs[2] = {};
         bs[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         bs[0].Transition = {y_gpu_.res.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -793,106 +1000,188 @@ public:
         bs[1].Transition = {buf_a_.res.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
         cmd_->ResourceBarrier(2, bs);
 
-        dispatch_pconv_rb(buf_a_, Hy, Wy, ha_rb0_, false);
+        if (!dispatch_pconv_rb(buf_a_, Hy, Wy, ha_rb0_, false)) return;
         uint32_t h1 = Hy / 2u, w1 = Wy / 2u;
-        ensure_gpu_buf(buf_b_, (uint64_t)h1 * w1 * 256u * 4u);
+        if (!ensure_gpu_buf(buf_b_, (uint64_t)h1 * w1 * 256u * 4u)) return;
         dispatch_conv2x2_down(buf_a_.va, Hy, Wy, 320u, ha_d1_, buf_b_.va, false, false);
-        dispatch_pconv_rb(buf_b_, h1, w1, ha_rb1_, false);
-        dispatch_pconv_rb(buf_b_, h1, w1, ha_rb2_, false);
-        dispatch_pconv_rb(buf_b_, h1, w1, ha_rb3_, false);
+        if (oom_ || !dispatch_pconv_rb(buf_b_, h1, w1, ha_rb1_, false) ||
+            !dispatch_pconv_rb(buf_b_, h1, w1, ha_rb2_, false) ||
+            !dispatch_pconv_rb(buf_b_, h1, w1, ha_rb3_, false)) return;
 
         uint32_t h2 = h1 / 2u, w2 = w1 / 2u;
-        ensure_gpu_buf(buf_a_, (uint64_t)h2 * w2 * 256u * 4u);
+        if (!ensure_gpu_buf(buf_a_, (uint64_t)h2 * w2 * 256u * 4u)) return;
         dispatch_conv2x2_down(buf_b_.va, h1, w1, 256u, ha_d2_, buf_a_.va, false, false);
+        if (oom_) return;
 
         z_cpu.resize((size_t)h2 * w2 * 256u);
         readback_from_gpu(buf_a_, z_cpu.data(), (uint64_t)z_cpu.size() * 4u);
     }
 
     void gpu_h_s(const std::vector<float>& z_hat, uint32_t Hz, uint32_t Wz) {
-        ensure_gpu_buf(buf_a_, (uint64_t)Hz * Wz * 256u * 4u);
+        if (oom_) return;
+        if (!ensure_gpu_buf(buf_a_, (uint64_t)Hz * Wz * 256u * 4u)) return;
         upload_to_gpu(buf_a_, z_hat.data(), (uint64_t)z_hat.size() * 4u);
 
         uint32_t h1 = Hz * 2u, w1 = Wz * 2u;
-        ensure_gpu_buf(buf_b_, (uint64_t)h1 * w1 * 256u * 4u);
+        if (oom_ || !ensure_gpu_buf(buf_b_, (uint64_t)h1 * w1 * 256u * 4u)) return;
         dispatch_deconv2x2_up(buf_a_.va, Hz, Wz, 256u, hs_u0_, buf_b_.va, false, false);
-        dispatch_pconv_rb(buf_b_, h1, w1, hs_rb0_, false);
-        dispatch_pconv_rb(buf_b_, h1, w1, hs_rb1_, false);
-        dispatch_pconv_rb(buf_b_, h1, w1, hs_rb2_, false);
+        if (oom_ || !dispatch_pconv_rb(buf_b_, h1, w1, hs_rb0_, false) ||
+            !dispatch_pconv_rb(buf_b_, h1, w1, hs_rb1_, false) ||
+            !dispatch_pconv_rb(buf_b_, h1, w1, hs_rb2_, false)) return;
 
         uint32_t h2 = h1 * 2u, w2 = w1 * 2u;
-        ensure_gpu_buf(common_g_, (uint64_t)h2 * w2 * 640u * 4u);
+        if (!ensure_gpu_buf(common_g_, (uint64_t)h2 * w2 * 640u * 4u)) return;
         dispatch_deconv2x2_up(buf_b_.va, h1, w1, 640u, hs_u1_, common_g_.va, false, false);
-        dispatch_pconv_rb(common_g_, h2, w2, hs_rb3_, false);
+        if (!oom_) dispatch_pconv_rb(common_g_, h2, w2, hs_rb3_, false);
     }
 
     bool gpu_g_s_to_u8(GpuBuf& y_hat_buf, uint32_t Hy, uint32_t Wy,
                        uint32_t orig_w, uint32_t orig_h, bool output_bgra, uint8_t* out_rgba, std::string& err) {
         const bool prog = has_progress_cb();
-        const bool huge = ((uint64_t)Hy * 16u * Wy * 16u >= 10000000ull);
-        auto stage_sync = [&](int32_t pm, int32_t cap, const char* lbl) -> bool {
-            if (prog || huge) flush_and_wait();
-            if (prog && !report_progress(pm, cap, lbl)) { err = "Cancelled by user"; return false; }
-            return true;
-        };
-
-        uint32_t h3 = Hy * 2u, w3 = Wy * 2u;
-        if (!ensure_gpu_buf(buf_b_, (uint64_t)h3 * w3 * 384u * 2u)) { err = "GPU out of memory in g_s stage 1"; return false; }
-        dispatch_deconv2x2_up(y_hat_buf.va, Hy, Wy, 384u, gs_u0_, buf_b_.va, false, true);
-        for (size_t k = 0; k < gs_rbm_.size(); ++k) {
-            if (!dispatch_pconv_rb(buf_b_, h3, w3, gs_rbm_[k], true, prog, huge)) {
-                flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_s stage 1"; return false;
-            }
-            if (k == 1 && !stage_sync(705, 755, "Reconstructing image (2 of 4)...")) return false;
-        }
-        if (!stage_sync(755, 860, "Reconstructing image (3 of 4)...")) return false;
-
-        uint32_t h2 = h3 * 2u, w2 = w3 * 2u;
-        if (!ensure_gpu_buf(buf_a_, (uint64_t)h2 * w2 * 192u * 2u)) { err = "GPU out of memory in g_s stage 3"; return false; }
-        dispatch_deconv2x2_up(buf_b_.va, h3, w3, 192u, gs_u1_, buf_a_.va, true, true);
-        if (!dispatch_pconv_rb(buf_a_, h2, w2, gs_rb0_, true, prog, huge) ||
-            !dispatch_pconv_rb(buf_a_, h2, w2, gs_rb1_, true, prog, huge)) {
-            flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_s stage 3"; return false;
-        }
-        if (!stage_sync(860, 980, "Reconstructing image (4 of 4)...")) return false;
-
-        uint32_t h1 = h2 * 2u, w1 = w2 * 2u;
-        if (huge) {
-            if (buf_b_.res) { buf_b_.res.Reset(); buf_b_.bytes = 0; buf_b_.va = 0; }
-            retired_.clear();
-        }
-        if (!ensure_gpu_buf(buf_b_, (uint64_t)h1 * w1 * 96u * 2u)) { err = "GPU out of memory in g_s stage 4"; return false; }
-        dispatch_deconv2x2_up(buf_a_.va, h2, w2, 96u, gs_u2_, buf_b_.va, true, true);
-        if (huge) {
-            flush_and_wait();
-            if (buf_a_.res)    { buf_a_.res.Reset();    buf_a_.bytes = 0;    buf_a_.va = 0; }
-            if (pack_buf_.res) { pack_buf_.res.Reset(); pack_buf_.bytes = 0; pack_buf_.va = 0; }
-            retired_.clear();
-        }
-        if (!dispatch_pconv_rb(buf_b_, h1, w1, gs_rb2_, true, prog, huge)) {
-            flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_s rb2"; return false;
-        }
-        if (huge && !stage_sync(920, 980, "Reconstructing image (4 of 4)...")) return false;
-        if (!dispatch_pconv_rb(buf_b_, h1, w1, gs_rb3_, true, prog, huge)) {
-            flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_s rb3"; return false;
-        }
-
-        uint32_t Hp = h1 * 2u, Wp = w1 * 2u;
+        const uint32_t Hp = Hy * 16u, Wp = Wy * 16u;
+        const bool huge = ((uint64_t)Hp * Wp >= 10000000ull);
+        const bool use_tiled = ((uint64_t)Hp * Wp > 22000000ull) || force_tile_g_;
         uint32_t pad_l = (Wp - orig_w) / 2u, pad_t = (Hp - orig_h) / 2u;
-        uint64_t out_bytes = (uint64_t)orig_w * orig_h * 4u;
-        if (!ensure_gpu_buf(rgba_out_buf_, out_bytes)) { err = "GPU out of memory for output buffer"; return false; }
 
-        uint32_t p[12] = {h1, w1, orig_w, orig_h, pad_l, pad_t, output_bgra ? 1u : 0u};
-        cmd_->SetPipelineState(pso_deconv4_.Get());
-        cmd_->SetComputeRoot32BitConstants(0, 12, p, 0);
-        cmd_->SetComputeRootShaderResourceView(1, buf_b_.va);
-        cmd_->SetComputeRootShaderResourceView(2, gs_cl_w_va_);
-        cmd_->SetComputeRootShaderResourceView(3, gs_cl_b_va_);
-        cmd_->SetComputeRootUnorderedAccessView(10, rgba_out_buf_.va);
-        cmd_->Dispatch((Wp + 15u) / 16u, (Hp + 7u) / 8u, 1);
-        uav_barrier();
+        if (!use_tiled) {
+            auto stage_sync = [&](int32_t pm, int32_t cap, const char* lbl) -> bool {
+                if (prog || huge) flush_and_wait();
+                if (prog && !report_progress(pm, cap, lbl)) { err = "Cancelled by user"; return false; }
+                return true;
+            };
 
-        readback_from_gpu(rgba_out_buf_, out_rgba, out_bytes);
+            uint32_t h3 = Hy * 2u, w3 = Wy * 2u;
+            if (!ensure_gpu_buf(buf_b_, (uint64_t)h3 * w3 * 384u * 2u)) { err = "GPU_OOM: g_s stage 1"; return false; }
+            dispatch_deconv2x2_up(y_hat_buf.va, Hy, Wy, 384u, gs_u0_, buf_b_.va, false, true);
+            for (size_t k = 0; k < gs_rbm_.size(); ++k) {
+                if (oom_ || !dispatch_pconv_rb(buf_b_, h3, w3, gs_rbm_[k], true, prog, huge)) {
+                    flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: g_s stage 1"; return false;
+                }
+                if (k == 1 && !stage_sync(705, 755, "Reconstructing image (2 of 4)...")) return false;
+            }
+            if (!stage_sync(755, 860, "Reconstructing image (3 of 4)...")) return false;
+
+            uint32_t h2 = h3 * 2u, w2 = w3 * 2u;
+            if (!ensure_gpu_buf(buf_a_, (uint64_t)h2 * w2 * 192u * 2u)) { err = "GPU_OOM: g_s stage 3"; return false; }
+            dispatch_deconv2x2_up(buf_b_.va, h3, w3, 192u, gs_u1_, buf_a_.va, true, true);
+            if (oom_ || !dispatch_pconv_rb(buf_a_, h2, w2, gs_rb0_, true, prog, huge) ||
+                !dispatch_pconv_rb(buf_a_, h2, w2, gs_rb1_, true, prog, huge)) {
+                flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: g_s stage 3"; return false;
+            }
+            if (!stage_sync(860, 980, "Reconstructing image (4 of 4)...")) return false;
+
+            uint32_t h1 = h2 * 2u, w1 = w2 * 2u;
+            if (huge) {
+                if (buf_b_.res) { buf_b_.res.Reset(); buf_b_.bytes = 0; buf_b_.va = 0; }
+                retired_.clear();
+            }
+            if (!ensure_gpu_buf(buf_b_, (uint64_t)h1 * w1 * 96u * 2u)) { err = "GPU_OOM: g_s stage 4"; return false; }
+            dispatch_deconv2x2_up(buf_a_.va, h2, w2, 96u, gs_u2_, buf_b_.va, true, true);
+            if (oom_) { err = "GPU_OOM: g_s stage 4"; return false; }
+            if (huge) {
+                flush_and_wait();
+                if (buf_a_.res)    { buf_a_.res.Reset();    buf_a_.bytes = 0;    buf_a_.va = 0; }
+                if (pack_buf_.res) { pack_buf_.res.Reset(); pack_buf_.bytes = 0; pack_buf_.va = 0; }
+                retired_.clear();
+            }
+            if (!dispatch_pconv_rb(buf_b_, h1, w1, gs_rb2_, true, prog, huge)) {
+                flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: g_s rb2"; return false;
+            }
+            if (huge && !stage_sync(920, 980, "Reconstructing image (4 of 4)...")) return false;
+            if (!dispatch_pconv_rb(buf_b_, h1, w1, gs_rb3_, true, prog, huge)) {
+                flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: g_s rb3"; return false;
+            }
+
+            uint64_t out_bytes = (uint64_t)orig_w * orig_h * 4u;
+            if (!ensure_gpu_buf(rgba_out_buf_, out_bytes)) { err = "GPU_OOM: output buffer"; return false; }
+
+            uint32_t p[12] = {h1, w1, orig_w, orig_h, pad_l, pad_t, output_bgra ? 1u : 0u};
+            cmd_->SetPipelineState(pso_deconv4_.Get());
+            cmd_->SetComputeRoot32BitConstants(0, 12, p, 0);
+            cmd_->SetComputeRootShaderResourceView(1, buf_b_.va);
+            cmd_->SetComputeRootShaderResourceView(2, gs_cl_w_va_);
+            cmd_->SetComputeRootShaderResourceView(3, gs_cl_b_va_);
+            cmd_->SetComputeRootUnorderedAccessView(10, rgba_out_buf_.va);
+            cmd_->Dispatch((Wp + 15u) / 16u, (Hp + 7u) / 8u, 1);
+            uav_barrier();
+
+            readback_from_gpu(rgba_out_buf_, out_rgba, out_bytes);
+            if (oom_) { err = "GPU_OOM: output readback"; return false; }
+            return true;
+        }
+
+        // Exact bit-identical band-tiled g_s (±4 latent row = ±64 px halo, caps VRAM < 1 GiB even on 100+ MP!)
+        const uint32_t HALO_LY = (uint32_t)((m_.hdr.g_mid_blocks + 3u) / 2u) + 1u;
+        uint32_t band_Hy = calc_band_hy(Hy, Wp, 16000000ull, HALO_LY, force_tile_g_);
+        uint32_t num_bands = (Hy + band_Hy - 1u) / band_Hy;
+
+        for (uint32_t bi = 0; bi < num_bands; ++bi) {
+            uint32_t ly0 = bi * band_Hy;
+            uint32_t ly1 = std::min(Hy, ly0 + band_Hy);
+            uint32_t y0 = ly0 * 16u, y1 = ly1 * 16u;
+
+            int out_y0 = std::clamp((int)y0 - (int)pad_t, 0, (int)orig_h);
+            int out_y1 = std::clamp((int)y1 - (int)pad_t, out_y0, (int)orig_h);
+            uint32_t band_orig_h = (uint32_t)(out_y1 - out_y0);
+            if (band_orig_h == 0u) continue;
+
+            if (prog) {
+                char lbl[64];
+                std::snprintf(lbl, sizeof(lbl), "Reconstructing image (%u of %u)...", bi + 1u, num_bands);
+                int32_t pm  = 650 + (int32_t)((330ull * bi) / num_bands);
+                int32_t cap = 650 + (int32_t)((330ull * (bi + 1u)) / num_bands);
+                if (!report_progress(pm, cap, lbl)) { err = "Cancelled by user"; return false; }
+            }
+
+            uint32_t top_lh = (ly0 > 0u) ? std::min(ly0, HALO_LY) : 0u;
+            uint32_t bot_lh = (ly1 < Hy) ? std::min(Hy - ly1, HALO_LY) : 0u;
+            uint32_t in_ly0 = ly0 - top_lh;
+            uint32_t in_ly1 = ly1 + bot_lh;
+            uint32_t bHy = in_ly1 - in_ly0;
+            uint32_t bh3 = bHy * 2u, w3 = Wy * 2u;
+            uint32_t bh2 = bh3 * 2u, w2 = w3 * 2u;
+            uint32_t bh1 = bh2 * 2u, w1 = w2 * 2u;
+            uint32_t bHp = bh1 * 2u;
+
+            D3D12_GPU_VIRTUAL_ADDRESS yh_va = y_hat_buf.va + (uint64_t)in_ly0 * Wy * 320u * 4u;
+            if (!ensure_gpu_buf(buf_b_, (uint64_t)bh3 * w3 * 384u * 2u)) { err = "GPU_OOM: tiled g_s stage 1"; return false; }
+            dispatch_deconv2x2_up(yh_va, bHy, Wy, 384u, gs_u0_, buf_b_.va, false, true);
+            for (size_t k = 0; k < gs_rbm_.size(); ++k) {
+                if (oom_ || !dispatch_pconv_rb(buf_b_, bh3, w3, gs_rbm_[k], true, prog, true)) {
+                    flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: tiled g_s stage 1"; return false;
+                }
+            }
+
+            if (!ensure_gpu_buf(buf_a_, (uint64_t)bh2 * w2 * 192u * 2u)) { err = "GPU_OOM: tiled g_s stage 2"; return false; }
+            dispatch_deconv2x2_up(buf_b_.va, bh3, w3, 192u, gs_u1_, buf_a_.va, true, true);
+            if (oom_ || !dispatch_pconv_rb(buf_a_, bh2, w2, gs_rb0_, true, prog, true) ||
+                !dispatch_pconv_rb(buf_a_, bh2, w2, gs_rb1_, true, prog, true)) {
+                flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: tiled g_s stage 2"; return false;
+            }
+
+            if (!ensure_gpu_buf(buf_b_, (uint64_t)bh1 * w1 * 96u * 2u)) { err = "GPU_OOM: tiled g_s stage 3"; return false; }
+            dispatch_deconv2x2_up(buf_a_.va, bh2, w2, 96u, gs_u2_, buf_b_.va, true, true);
+            if (oom_ || !dispatch_pconv_rb(buf_b_, bh1, w1, gs_rb2_, true, prog, true) ||
+                !dispatch_pconv_rb(buf_b_, bh1, w1, gs_rb3_, true, prog, true)) {
+                flush_and_wait(); err = is_cancelled() ? "Cancelled by user" : "GPU_OOM: tiled g_s stage 3"; return false;
+            }
+
+            uint32_t band_pad_t = (uint32_t)((int)pad_t + out_y0 - (int)in_ly0 * 16);
+            uint64_t out_bytes = (uint64_t)orig_w * band_orig_h * 4u;
+            if (!ensure_gpu_buf(rgba_out_buf_, out_bytes)) { err = "GPU_OOM: tiled output buffer"; return false; }
+            uint32_t p[12] = {bh1, w1, orig_w, band_orig_h, pad_l, band_pad_t, output_bgra ? 1u : 0u};
+            cmd_->SetPipelineState(pso_deconv4_.Get());
+            cmd_->SetComputeRoot32BitConstants(0, 12, p, 0);
+            cmd_->SetComputeRootShaderResourceView(1, buf_b_.va);
+            cmd_->SetComputeRootShaderResourceView(2, gs_cl_w_va_);
+            cmd_->SetComputeRootShaderResourceView(3, gs_cl_b_va_);
+            cmd_->SetComputeRootUnorderedAccessView(10, rgba_out_buf_.va);
+            cmd_->Dispatch((Wp + 15u) / 16u, (bHp + 7u) / 8u, 1);
+            uav_barrier();
+
+            readback_from_gpu(rgba_out_buf_, out_rgba + (size_t)out_y0 * orig_w * 4u, out_bytes);
+            if (oom_) { err = "GPU_OOM: tiled output readback"; return false; }
+        }
         return true;
     }
 
@@ -900,6 +1189,7 @@ public:
     bool encode(const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t stride,
                 EncodedStreams& out, std::string& err) override {
         StageProfiler prof("D3D12-v2.1-ENCODE");
+        oom_ = false;
         cmd_->SetComputeRootSignature(rs_.Get());
 
         const uint32_t p = 256u;
@@ -909,16 +1199,29 @@ public:
         uint32_t H2 = Hy / 2u,  W2 = Wy / 2u;
         uint32_t H4 = Hy / 4u,  W4 = Wy / 4u;
         uint32_t Hz = H4,       Wz = W4;
+        const bool huge_vram = ((uint64_t)Hp * Wp >= 24000000ull);
+
+        auto fail_oom = [&](const char* msg) -> bool {
+            release_all_scratch();
+            err = msg;
+            return false;
+        };
+        if (force_oom_ || (uint64_t)Hy * Wy * 960ull * 4ull > 0x7FFFFF00ull) {
+            return fail_oom("GPU_OOM: image exceeds D3D12 2 GiB buffer limit");
+        }
 
         // 1. g_a & h_a on GPU
         if (!report_progress(1, 135, "Analyzing image (1 of 4)...")) { err = "Cancelled by user"; return false; }
-        if (!gpu_g_a(rgb, w, h, stride, Hp, Wp, err)) return false;
+        if (!gpu_g_a(rgb, w, h, stride, Hp, Wp, err)) {
+            if (err != "Cancelled by user" || huge_vram) release_all_scratch();
+            return false;
+        }
         if (prof.on) { flush_and_wait(); prof.mark("g_a"); }
 
         std::vector<float> z_cpu;
         gpu_h_a(Hy, Wy, z_cpu);
+        if (oom_) return fail_oom("GPU_OOM: h_a");
         prof.mark("h_a+rb");
-        const bool huge_vram = ((uint64_t)Hp * Wp >= 24000000ull);
         auto release_d3d = [&](GpuBuf& b) {
             if (b.res) { if (b.mapped) { b.res->Unmap(0, nullptr); b.mapped = nullptr; } b.res.Reset(); b.bytes = 0; b.va = 0; }
         };
@@ -926,7 +1229,10 @@ public:
             release_d3d(rgb_in_buf_); release_d3d(tmp_n1_buf_); release_d3d(buf_b_); release_d3d(pack_buf_);
             retired_.clear();
         }
-        if (!report_progress(350, 375, "Encoding hyperprior...")) { err = "Cancelled by user"; return false; }
+        if (!report_progress(350, 375, "Encoding hyperprior...")) {
+            if (huge_vram) release_all_scratch();
+            err = "Cancelled by user"; return false;
+        }
 
         // 2. rANS encode z
         enc_z_.clear();
@@ -944,9 +1250,11 @@ public:
 
         // 3. h_s(z_hat) on GPU (common_g_ stays on GPU!)
         gpu_h_s(z_cpu, Hz, Wz);
+        if (oom_) return fail_oom("GPU_OOM: h_s");
         if (prof.on) { flush_and_wait(); prof.mark("h_s"); }
         if (!report_progress(375, 430, "Encoding coarse context...")) {
-            flush_and_wait(); err = "Cancelled by user"; return false;
+            if (huge_vram) release_all_scratch(); else flush_and_wait();
+            err = "Cancelled by user"; return false;
         }
 
         // 4. HPCM encode passes
@@ -962,7 +1270,7 @@ public:
             !ensure_gpu_buf(buf_a_,      (uint64_t)Hy * Wy * 960u * 4u) ||
             !ensure_gpu_buf(enc_yq_g_,   (uint64_t)total_syms * sizeof(int16_t)) ||
             !ensure_gpu_buf(enc_sidx_g_, (uint64_t)total_syms * sizeof(uint8_t))) {
-            flush_and_wait(); err = "GPU out of memory for HPCM context buffers"; return false;
+            return fail_oom("GPU_OOM: HPCM context buffers");
         }
 
         // Extract CtxS1, Y_s1, Y_s2 on GPU
@@ -1051,10 +1359,11 @@ public:
         if (prof.on) { flush_and_wait(); prof.mark("s1+s2+trans"); }
 
         // Pre-allocate flat readback staging buffer for overlapped GPU->CPU rANS during s3!
+        if (oom_) return fail_oom("GPU_OOM: HPCM s1/s2");
         uint64_t rb_sidx_base = align256((uint64_t)total_syms * sizeof(int16_t));
         uint64_t rb_total = rb_sidx_base + (uint64_t)total_syms * sizeof(uint8_t);
         if (!alloc_buf(staging_rb_, rb_total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)) {
-            flush_and_wait(); err = "Out of memory for readback buffer"; return false;
+            return fail_oom("GPU_OOM: readback buffer");
         }
 
         auto kickoff_enc_slice = [&](uint32_t slice_off, uint32_t slice_cnt) -> uint64_t {
@@ -1116,20 +1425,25 @@ public:
             static constexpr int32_t kD3dEncCap[6] = { 620, 715, 810, 905, 975, 995 };
             uint32_t s_off = 0, s_cnt = 0;
             uint64_t s_fence = launch_s3_enc(0u, s_off, s_cnt);
+            if (oom_) return fail_oom("GPU_OOM: HPCM s3 encode");
             for (uint32_t step = 0; step < 6u; ++step) {
                 wait_for_fence(s_fence);
                 if (!report_progress(kD3dEncPm[step], kD3dEncCap[step], kD3dEncNext[step])) {
-                    retired_.clear(); up_cursor_ = 0;
+                    if (huge_vram) release_all_scratch(); else { retired_.clear(); up_cursor_ = 0; }
                     err = "Cancelled by user"; return false;
                 }
                 uint32_t cur_s_off = s_off, cur_s_cnt = s_cnt;
-                if (step + 1u < 6u) s_fence = launch_s3_enc(step + 1u, s_off, s_cnt);
+                if (step + 1u < 6u) {
+                    s_fence = launch_s3_enc(step + 1u, s_off, s_cnt);
+                    if (oom_) return fail_oom("GPU_OOM: HPCM s3 encode");
+                }
                 rans_slice(cur_s_off, cur_s_cnt);
             }
         } else {
             for (uint32_t step = 0; step < 6u; ++step) {
                 uint32_t step_off = 0, step_cnt = 0;
                 uint64_t cur_fence = launch_s3_enc(step, step_off, step_cnt);
+                if (oom_) return fail_oom("GPU_OOM: HPCM s3 encode");
                 wait_for_fence(prev_fence);
                 rans_slice(prev_off, prev_cnt);
                 prev_off = step_off; prev_cnt = step_cnt; prev_fence = cur_fence;
@@ -1139,13 +1453,11 @@ public:
         }
 
         if (huge_vram) {
-            release_d3d(buf_a_); release_d3d(buf_b_); release_d3d(tmp_n1_buf_); release_d3d(tmp2_buf_);
-            release_d3d(q_i8_buf_); release_d3d(y_gpu_); release_d3d(yhat_g_); release_d3d(common_g_);
-            release_d3d(ctx_next_g_); release_d3d(ctx_out_g_); release_d3d(ctx_new_g_);
-            release_d3d(enc_yq_g_); release_d3d(enc_sidx_g_);
+            release_all_scratch();
+        } else {
+            retired_.clear();
+            up_cursor_ = 0;
         }
-        retired_.clear();
-        up_cursor_ = 0;
         out.y_stream = enc_y_.flush(m_.cdf_y);
         prof.mark("y_rans_tail+flush");
         prof.dump();
@@ -1160,14 +1472,26 @@ public:
                 bool output_bgra,
                 std::vector<uint8_t>& out_rgba, std::string& err) override {
         StageProfiler prof("D3D12-v2.1-DECODE");
+        oom_ = false;
         cmd_->SetComputeRootSignature(rs_.Get());
 
         uint32_t Hz = shape_h, Wz = shape_w;
         uint32_t Hy = Hz * 4u, Wy = Wz * 4u;
         uint32_t H2 = Hy / 2u, W2 = Wy / 2u;
         uint32_t H4 = Hz,      W4 = Wz;
+        const uint64_t pad_px = (uint64_t)Hy * 16u * Wy * 16u;
+        const bool huge_vram = (pad_px >= 24000000ull);
+        const bool tiled_g   = (pad_px > 22000000ull) || force_tile_g_;
 
-        const bool huge_vram = ((uint64_t)Hy * 16u * Wy * 16u >= 24000000ull);
+        auto fail_oom = [&](const char* msg) -> bool {
+            release_all_scratch();
+            err = msg;
+            return false;
+        };
+        if (force_oom_ || (uint64_t)Hy * Wy * 960ull * 4ull > 0x7FFFFF00ull) {
+            return fail_oom("GPU_OOM: image exceeds D3D12 2 GiB buffer limit");
+        }
+
         auto release_d3d = [&](GpuBuf& b) {
             if (b.res) { if (b.mapped) { b.res->Unmap(0, nullptr); b.mapped = nullptr; } b.res.Reset(); b.bytes = 0; b.va = 0; }
         };
@@ -1190,13 +1514,19 @@ public:
 
         // 2. h_s(z_hat) on GPU
         gpu_h_s(z_hat, Hz, Wz);
+        if (oom_) return fail_oom("GPU_OOM: h_s");
         if (prof.on) { flush_and_wait(); prof.mark("h_s"); }
         if (has_progress_cb()) {
             flush_and_wait();
-            if (!report_progress(20, 70, "Decoding coarse context...")) { err = "Cancelled by user"; return false; }
+            if (!report_progress(20, 70, "Decoding coarse context...")) {
+                if (huge_vram) release_all_scratch();
+                err = "Cancelled by user"; return false;
+            }
         }
 
         uint32_t max_step_syms = Hy * Wy * 40u;
+        uint64_t rb_need = tiled_g ? (uint64_t)max_step_syms
+                                   : std::max<uint64_t>((uint64_t)orig_w * orig_h * 4u, (uint64_t)max_step_syms);
         if (!ensure_gpu_buf(ctx_next_g_, (uint64_t)Hy * Wy * 640u * 4u) ||
             !ensure_gpu_buf(ctx_out_g_,  (uint64_t)Hy * Wy * 640u * 4u) ||
             !ensure_gpu_buf(ctx_new_g_,  (uint64_t)Hy * Wy * 640u * 4u) ||
@@ -1206,9 +1536,9 @@ public:
             !ensure_gpu_buf(buf_a_,      (uint64_t)Hy * Wy * 960u * 4u) ||
             !ensure_gpu_buf(dec_sidx_g_, (uint64_t)max_step_syms * sizeof(uint8_t)) ||
             !ensure_gpu_buf(dec_yq_g_,   (uint64_t)max_step_syms * sizeof(int16_t)) ||
-            !alloc_buf(staging_rb_, std::max<uint64_t>((uint64_t)orig_w * orig_h * 4u, (uint64_t)max_step_syms),
+            !alloc_buf(staging_rb_, rb_need,
                        D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)) {
-            flush_and_wait(); err = "GPU out of memory for decode buffers"; return false;
+            return fail_oom("GPU_OOM: decode buffers");
         }
 
         h_yq_.resize(max_step_syms);
@@ -1230,12 +1560,14 @@ public:
 
         auto finish_rans_and_scatter = [&](uint64_t f_sidx, uint32_t cnt, D3D12_GPU_VIRTUAL_ADDRESS ctx_va,
                                            D3D12_GPU_VIRTUAL_ADDRESS yh_va, uint32_t H, uint32_t W, uint32_t mode, uint32_t step) {
+            if (oom_ || f_sidx == 0) return;
             wait_for_fence(f_sidx);
             const uint8_t* si = staging_rb_.mapped;
             for (uint32_t i = 0; i < cnt; ++i) {
                 h_yq_[i] = (int16_t)dec_y_.decode_symbol((int32_t)si[i], m_.cdf_y);
             }
             upload_to_gpu(dec_yq_g_, h_yq_.data(), (uint64_t)cnt * sizeof(int16_t));
+            if (oom_) return;
             uint32_t sp[12] = {H, W, mode, step};
             cmd_->SetPipelineState(pso_scatyq_.Get());
             cmd_->SetComputeRoot32BitConstants(0, 12, sp, 0);
@@ -1314,8 +1646,10 @@ public:
         if (prof.on) { flush_and_wait(); prof.mark("s1+s2+trans"); }
 
         // --- Scale 3 ---
+        if (oom_) return fail_oom("GPU_OOM: HPCM s1/s2 decode");
         if (!report_progress(70, 170, "Decoding context (1 of 6)...")) {
-            flush_and_wait(); err = "Cancelled by user"; return false;
+            if (huge_vram) release_all_scratch(); else flush_and_wait();
+            err = "Cancelled by user"; return false;
         }
         static constexpr const char* kD3dDecSteps[6] = {
             "Decoding context (2 of 6)...", "Decoding context (3 of 6)...",
@@ -1327,19 +1661,23 @@ public:
         for (uint32_t step = 0; step < 6u; ++step) {
             dispatch_adaptor(ctx_next_g_, yhat_g_, Hy * Wy, adp_s3_[step], buf_a_);
             dispatch_spatial_prior(buf_a_, Hy, Wy, sp3_b1_, sp3_b2_, sp3_out_, adapt_va_[step + 4], ctx_out_g_);
+            if (oom_) return fail_oom("GPU_OOM: HPCM s3 decode");
             if (prof.on) { flush_and_wait(); prof.mark("s3_sp_gpu"); }
 
             uint32_t cnt = 0;
             uint64_t fs = kickoff_sidx(ctx_out_g_.va, Hy, Wy, 2u, step, cnt);
+            if (oom_) return fail_oom("GPU_OOM: HPCM s3 readback");
             if (step < 5u) {
                 dispatch_cross_attn(ctx_out_g_, ctx_next_g_, Hy, Wy, attn_s3_, ctx_new_g_);
                 std::swap(ctx_next_g_, ctx_new_g_);
-                submit_async();
+                if (!oom_) submit_async();
             }
             finish_rans_and_scatter(fs, cnt, ctx_out_g_.va, yhat_g_.va, Hy, Wy, 2u, step);
+            if (oom_) return fail_oom("GPU_OOM: HPCM s3 attn");
             if (prof.on) { flush_and_wait(); prof.mark("s3_attn+rans_ovl"); }
             if (!report_progress(kD3dDecPm[step], kD3dDecCap[step], kD3dDecSteps[step])) {
-                flush_and_wait(); err = "Cancelled by user"; return false;
+                if (huge_vram) release_all_scratch(); else flush_and_wait();
+                err = "Cancelled by user"; return false;
             }
         }
 
@@ -1348,15 +1686,16 @@ public:
             flush_and_wait();
             release_d3d(common_g_); release_d3d(ctx_next_g_); release_d3d(ctx_out_g_); release_d3d(ctx_new_g_);
             release_d3d(yhat_s1_g_); release_d3d(yhat_s2_g_); release_d3d(tmp2_buf_); release_d3d(q_i8_buf_);
-            release_d3d(dec_sidx_g_); release_d3d(dec_yq_g_);
+            release_d3d(dec_sidx_g_); release_d3d(dec_yq_g_); release_d3d(attn_q_); release_d3d(attn_k_);
             retired_.clear();
         }
         out_rgba.resize((size_t)orig_w * orig_h * 4u);
-        if (!gpu_g_s_to_u8(yhat_g_, Hy, Wy, orig_w, orig_h, output_bgra, out_rgba.data(), err)) return false;
+        if (!gpu_g_s_to_u8(yhat_g_, Hy, Wy, orig_w, orig_h, output_bgra, out_rgba.data(), err)) {
+            if (err != "Cancelled by user" || huge_vram) release_all_scratch();
+            return false;
+        }
         if (huge_vram) {
-            release_d3d(buf_a_); release_d3d(buf_b_); release_d3d(tmp_n1_buf_); release_d3d(pack_buf_);
-            release_d3d(yhat_g_); release_d3d(rgba_out_buf_);
-            retired_.clear();
+            release_all_scratch();
         }
         report_progress(980, 995, "Saving decoded image...");
         prof.mark("g_s+u8_rb");
@@ -1368,6 +1707,7 @@ private:
     const HpcmModel& m_;
     std::string dev_name_;
     bool is_uma_ = false;
+    bool force_tile_g_ = false, force_oom_ = false, oom_ = false;
     uint32_t vendor_id_ = 0;
     int force_tile_ = 0;
 

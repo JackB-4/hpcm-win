@@ -595,7 +595,8 @@ static void trans_s2_to_s3(ThreadPool& pool, const float* ctx_s2, const float* y
 class HpcmCpuBackend final : public HpcmBackend {
 public:
     HpcmCpuBackend(const HpcmModel& model, int32_t num_threads)
-        : m_(model), pool_(num_threads), isa_(detect_cpu_isa()), tls_(pool_.num_threads())
+        : m_(model), pool_(num_threads), isa_(detect_cpu_isa()), tls_(pool_.num_threads()),
+          force_tile_g_(std::getenv("HPCM_FORCE_TILE_G") != nullptr)
     {
         switch (isa_) {
             case CpuIsa::AVX512_VNNI: gemm_ = &gemm_strip_avx512_vnni; break;
@@ -679,10 +680,11 @@ public:
 
     // Fused uint8 RGB + zero-pad + conv4x4_down(3 -> 96), 4-channel AVX2 unrolled (ZERO x_pad buffer!)
     void run_conv4x4_down_u8(const uint8_t* rgb, uint32_t orig_w, uint32_t orig_h, uint32_t stride,
-                             int32_t Hp, int32_t Wp, float* out) {
+                             int32_t Hp, int32_t Wp, float* out,
+                             int32_t in_y0 = 0, int32_t pad_t_override = -1) {
         int32_t Ho = Hp / 2, Wo = Wp / 2;
         int32_t pad_l = (Wp - (int32_t)orig_w) / 2;
-        int32_t pad_t = (Hp - (int32_t)orig_h) / 2;
+        int32_t pad_t = (pad_t_override >= 0) ? pad_t_override : ((Hp - (int32_t)orig_h) / 2);
         const float* wt = m_.ga_c0_w; // [96, 48]
         const float* bi = m_.ga_c0_b; // [96]
         const float inv255 = 1.0f / 255.0f;
@@ -693,7 +695,7 @@ public:
                 for (int32_t xo = 0; xo < Wo; ++xo) {
                     int idx = 0;
                     for (int ky = 0; ky < 4; ++ky) {
-                        int32_t iy = yo * 2 - 1 + ky - pad_t;
+                        int32_t iy = yo * 2 - 1 + ky + in_y0 - pad_t;
                         bool y_ok = (iy >= 0 && iy < (int32_t)orig_h);
                         const uint8_t* row_p = y_ok ? (rgb + (size_t)iy * stride) : nullptr;
                         for (int kx = 0; kx < 4; ++kx) {
@@ -739,10 +741,11 @@ public:
 
     // Fused deconv4x4_up(96 -> 3) + crop + RGBA8/BGRA8 pack (reads inp[96] ONCE for all 3 RGB -> 3x faster, ZERO x_hat!)
     void run_deconv4x4_up_u8(const float* in, int32_t H, int32_t W,
-                             uint32_t orig_w, uint32_t orig_h, bool output_bgra, uint8_t* out_rgba) {
+                             uint32_t orig_w, uint32_t orig_h, bool output_bgra, uint8_t* out_rgba,
+                             int32_t pad_t_override = -1) {
         int32_t Hp = H * 2, Wp = W * 2;
         int32_t pad_l = (Wp - (int32_t)orig_w) / 2;
-        int32_t pad_t = (Hp - (int32_t)orig_h) / 2;
+        int32_t pad_t = (pad_t_override >= 0) ? pad_t_override : ((Hp - (int32_t)orig_h) / 2);
         const float* wt = m_.gs_cl_w; // [3, 4, 4, 96]
         const float b0 = m_.gs_cl_b[0], b1 = m_.gs_cl_b[1], b2 = m_.gs_cl_b[2];
 
@@ -1013,8 +1016,8 @@ public:
     }
 
     // AVX2-Vectorized Bit-Exact CrossAttentionCell (reuses quantized x_t / h_prev + 8-wide SIMD attn!)
-    void run_cross_attn(const float* x_t, const float* h_prev, int32_t H, int32_t W,
-                        const CrossAttnWeights& a, float* h_out) {
+    void run_cross_attn_band(const float* x_t, const float* h_prev, int32_t H, int32_t W,
+                             const CrossAttnWeights& a, float* h_out) {
         const int32_t M = H * W, C = a.C, ws = a.window_size, nh = a.num_heads;
         const int32_t hd = 20; // C / nh = 640 / 32 = 20
         const int32_t n_tok = ws * ws; // 16 or 64
@@ -1122,6 +1125,22 @@ public:
         });
     }
 
+    void run_cross_attn(const float* x_t, const float* h_prev, int32_t H, int32_t W,
+                        const CrossAttnWeights& a, float* h_out) {
+        if ((int64_t)H * W <= 65536ll) {
+            run_cross_attn_band(x_t, h_prev, H, W, a, h_out);
+            return;
+        }
+        int32_t ws = a.window_size;
+        int32_t band_h = std::max(ws, (65536 / std::max(1, W)) / ws * ws);
+        band_h = std::min(H, band_h);
+        for (int32_t y0 = 0; y0 < H; y0 += band_h) {
+            int32_t bh = std::min(band_h, H - y0);
+            size_t off = (size_t)y0 * W * a.C;
+            run_cross_attn_band(x_t + off, h_prev + off, bh, W, a, h_out + off);
+        }
+    }
+
     void run_spatial_prior(float* buf, int32_t H, int32_t W,
                            const std::vector<DWConvRBWeights>& b1,
                            const std::vector<DWConvRBWeights>& b2,
@@ -1139,73 +1158,229 @@ public:
 
     // ---- Subnetworks ----
 
+    static int32_t calc_band_hy(int32_t Hy, int32_t Wp, uint64_t max_band_px, int32_t halo_ly, bool force_tile) {
+        if (force_tile) {
+            int32_t b = std::max(4, std::min(Hy / 2, 16));
+            b = std::max(4, (b / 4) * 4);
+            return std::min(Hy, b);
+        }
+        uint64_t total_hy = max_band_px / (16ull * (uint64_t)std::max(1, Wp));
+        uint64_t pad2 = (uint64_t)(2 * halo_ly);
+        int32_t out_hy = (total_hy > pad2 + 4ull) ? (int32_t)(total_hy - pad2) : 4;
+        out_hy = std::max(4, (out_hy / 4) * 4);
+        return std::min(Hy, out_hy);
+    }
+
+    template <typename T>
+    static void free_vec(std::vector<T>& v) {
+        std::vector<T>().swap(v);
+    }
+
+    void release_large_scratch() {
+        free_vec(q_u8_raw_); q_u8_ptr_ = nullptr;
+        free_vec(a_scale_);  free_vec(a_center_);
+        free_vec(tmp1_);     free_vec(buf_a_);    free_vec(buf_b_);
+        free_vec(attn_q_);   free_vec(attn_k_);   free_vec(attn_v_);   free_vec(attn_o_);
+        free_vec(y_buf_);    free_vec(z_buf_);    free_vec(common_buf_);
+        free_vec(y_s1_);     free_vec(y_s2_);
+        free_vec(ctx_next_); free_vec(ctx_out_);  free_vec(ctx_new_);
+        free_vec(yhat_s1_);  free_vec(yhat_s2_);  free_vec(yhat_s3_);  free_vec(adp_960_);
+    }
+
     bool run_g_a_u8(const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t stride,
                     int32_t Hp, int32_t Wp, std::vector<float>& y_out) {
-        int32_t h1 = Hp / 2, w1 = Wp / 2;
-        buf_a_.resize((size_t)h1 * w1 * 96);
-        run_conv4x4_down_u8(rgb, w, h, stride, Hp, Wp, buf_a_.data());
-        if (is_cancelled()) return false;
-        run_pconv_rb(buf_a_.data(), h1, w1, m_.ga_rb0);
-        if (!report_progress(70, 135, "Analyzing image (1 of 4)...")) return false;
-        run_pconv_rb(buf_a_.data(), h1, w1, m_.ga_rb1);
-        if (!report_progress(135, 240, "Analyzing image (2 of 4)...")) return false;
-
-        int32_t h2 = h1 / 2, w2 = w1 / 2;
-        buf_b_.resize((size_t)h2 * w2 * 192);
-        run_conv2x2_down(buf_a_.data(), h1, w1, 96, m_.ga_d1, buf_b_.data());
-        if (is_cancelled()) return false;
-        run_pconv_rb(buf_b_.data(), h2, w2, m_.ga_rb2);
-        if (!report_progress(190, 240, "Analyzing image (2 of 4)...")) return false;
-        run_pconv_rb(buf_b_.data(), h2, w2, m_.ga_rb3);
-        if (!report_progress(240, 295, "Analyzing image (3 of 4)...")) return false;
-
-        int32_t h3 = h2 / 2, w3 = w2 / 2;
-        buf_a_.resize((size_t)h3 * w3 * 384);
-        run_conv2x2_down(buf_b_.data(), h2, w2, 192, m_.ga_d2, buf_a_.data());
-        for (size_t k = 0; k < m_.ga_rbm.size(); ++k) {
+        const bool use_tiled = ((uint64_t)Hp * (uint64_t)Wp > 16000000ull) || force_tile_g_;
+        if (!use_tiled) {
+            int32_t h1 = Hp / 2, w1 = Wp / 2;
+            buf_a_.resize((size_t)h1 * w1 * 96);
+            run_conv4x4_down_u8(rgb, w, h, stride, Hp, Wp, buf_a_.data());
             if (is_cancelled()) return false;
-            run_pconv_rb(buf_a_.data(), h3, w3, m_.ga_rbm[k]);
-            if (k == 1 && !report_progress(295, 350, "Analyzing image (4 of 4)...")) return false;
-        }
-        if (is_cancelled()) return false;
+            run_pconv_rb(buf_a_.data(), h1, w1, m_.ga_rb0);
+            if (!report_progress(70, 135, "Analyzing image (1 of 4)...")) return false;
+            run_pconv_rb(buf_a_.data(), h1, w1, m_.ga_rb1);
+            if (!report_progress(135, 240, "Analyzing image (2 of 4)...")) return false;
 
-        int32_t h4 = h3 / 2, w4 = w3 / 2;
-        y_out.resize((size_t)h4 * w4 * 320);
-        run_conv2x2_down(buf_a_.data(), h3, w3, 384, m_.ga_d3, y_out.data());
+            int32_t h2 = h1 / 2, w2 = w1 / 2;
+            buf_b_.resize((size_t)h2 * w2 * 192);
+            run_conv2x2_down(buf_a_.data(), h1, w1, 96, m_.ga_d1, buf_b_.data());
+            if (is_cancelled()) return false;
+            run_pconv_rb(buf_b_.data(), h2, w2, m_.ga_rb2);
+            if (!report_progress(190, 240, "Analyzing image (2 of 4)...")) return false;
+            run_pconv_rb(buf_b_.data(), h2, w2, m_.ga_rb3);
+            if (!report_progress(240, 295, "Analyzing image (3 of 4)...")) return false;
+
+            int32_t h3 = h2 / 2, w3 = w2 / 2;
+            buf_a_.resize((size_t)h3 * w3 * 384);
+            run_conv2x2_down(buf_b_.data(), h2, w2, 192, m_.ga_d2, buf_a_.data());
+            for (size_t k = 0; k < m_.ga_rbm.size(); ++k) {
+                if (is_cancelled()) return false;
+                run_pconv_rb(buf_a_.data(), h3, w3, m_.ga_rbm[k]);
+                if (k == 1 && !report_progress(295, 350, "Analyzing image (4 of 4)...")) return false;
+            }
+            if (is_cancelled()) return false;
+
+            int32_t h4 = h3 / 2, w4 = w3 / 2;
+            y_out.resize((size_t)h4 * w4 * 320);
+            run_conv2x2_down(buf_a_.data(), h3, w3, 384, m_.ga_d3, y_out.data());
+            return true;
+        }
+
+        // Exact bit-identical band-tiled CPU g_a (±4 latent row = ±64 px halo, caps RAM < 1.8 GB even on 100+ MP!)
+        int32_t Hy = Hp / 16, Wy = Wp / 16;
+        int32_t pad_t = (Hp - (int32_t)h) / 2;
+        y_out.resize((size_t)Hy * Wy * 320);
+        const int32_t HALO_LY = (int32_t)((m_.hdr.g_mid_blocks + 3u) / 2u) + 1;
+        int32_t band_Hy = calc_band_hy(Hy, Wp, 12000000ull, HALO_LY, force_tile_g_);
+        int32_t num_bands = (Hy + band_Hy - 1) / band_Hy;
+
+        for (int32_t bi = 0; bi < num_bands; ++bi) {
+            int32_t ly0 = bi * band_Hy;
+            int32_t ly1 = std::min(Hy, ly0 + band_Hy);
+            int32_t top_lh = (ly0 > 0) ? std::min(ly0, HALO_LY) : 0;
+            int32_t bot_lh = (ly1 < Hy) ? std::min(Hy - ly1, HALO_LY) : 0;
+            int32_t in_y0 = (ly0 - top_lh) * 16;
+            int32_t in_y1 = (ly1 + bot_lh) * 16;
+            int32_t bHp = in_y1 - in_y0;
+            int32_t bh1 = bHp / 2, w1 = Wp / 2;
+            int32_t bh2 = bh1 / 2, w2 = w1 / 2;
+            int32_t bh3 = bh2 / 2, w3 = w2 / 2;
+            int32_t bHy = bh3 / 2;
+
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "Analyzing image (%d of %d)...", bi + 1, num_bands);
+            int32_t pm  = 1 + (int32_t)((349ll * bi) / num_bands);
+            int32_t cap = 1 + (int32_t)((349ll * (bi + 1)) / num_bands);
+            if (!report_progress(pm, cap, lbl)) return false;
+
+            buf_a_.resize((size_t)bh1 * w1 * 96);
+            run_conv4x4_down_u8(rgb, w, h, stride, bHp, Wp, buf_a_.data(), in_y0, pad_t);
+            if (is_cancelled()) return false;
+            run_pconv_rb(buf_a_.data(), bh1, w1, m_.ga_rb0);
+            if (is_cancelled()) return false;
+            run_pconv_rb(buf_a_.data(), bh1, w1, m_.ga_rb1);
+            if (is_cancelled()) return false;
+
+            buf_b_.resize((size_t)bh2 * w2 * 192);
+            run_conv2x2_down(buf_a_.data(), bh1, w1, 96, m_.ga_d1, buf_b_.data());
+            if (is_cancelled()) return false;
+            run_pconv_rb(buf_b_.data(), bh2, w2, m_.ga_rb2);
+            if (is_cancelled()) return false;
+            run_pconv_rb(buf_b_.data(), bh2, w2, m_.ga_rb3);
+            if (is_cancelled()) return false;
+
+            buf_a_.resize((size_t)bh3 * w3 * 384);
+            run_conv2x2_down(buf_b_.data(), bh2, w2, 192, m_.ga_d2, buf_a_.data());
+            for (size_t k = 0; k < m_.ga_rbm.size(); ++k) {
+                if (is_cancelled()) return false;
+                run_pconv_rb(buf_a_.data(), bh3, w3, m_.ga_rbm[k]);
+            }
+            if (is_cancelled()) return false;
+
+            buf_b_.resize((size_t)bHy * Wy * 320);
+            run_conv2x2_down(buf_a_.data(), bh3, w3, 384, m_.ga_d3, buf_b_.data());
+            std::memcpy(y_out.data() + (size_t)ly0 * Wy * 320,
+                        buf_b_.data() + (size_t)top_lh * Wy * 320,
+                        (size_t)(ly1 - ly0) * Wy * 320 * sizeof(float));
+        }
         return true;
     }
 
     bool run_g_s_u8(const float* y_hat, int32_t Hy, int32_t Wy,
                     uint32_t orig_w, uint32_t orig_h, bool output_bgra, uint8_t* out_rgba) {
-        int32_t h3 = Hy * 2, w3 = Wy * 2;
-        buf_a_.resize((size_t)h3 * w3 * 384);
-        run_deconv2x2_up(y_hat, Hy, Wy, 384, m_.gs_u0, buf_a_.data());
-        for (size_t k = 0; k < m_.gs_rbm.size(); ++k) {
+        int32_t Hp = Hy * 16, Wp = Wy * 16;
+        const bool use_tiled = ((uint64_t)Hp * (uint64_t)Wp > 16000000ull) || force_tile_g_;
+        if (!use_tiled) {
+            int32_t h3 = Hy * 2, w3 = Wy * 2;
+            buf_a_.resize((size_t)h3 * w3 * 384);
+            run_deconv2x2_up(y_hat, Hy, Wy, 384, m_.gs_u0, buf_a_.data());
+            for (size_t k = 0; k < m_.gs_rbm.size(); ++k) {
+                if (is_cancelled()) return false;
+                run_pconv_rb(buf_a_.data(), h3, w3, m_.gs_rbm[k]);
+                if (k == 1 && !report_progress(705, 755, "Reconstructing image (2 of 4)...")) return false;
+            }
+            if (!report_progress(755, 860, "Reconstructing image (3 of 4)...")) return false;
+
+            int32_t h2 = h3 * 2, w2 = w3 * 2;
+            buf_b_.resize((size_t)h2 * w2 * 192);
+            run_deconv2x2_up(buf_a_.data(), h3, w3, 192, m_.gs_u1, buf_b_.data());
             if (is_cancelled()) return false;
-            run_pconv_rb(buf_a_.data(), h3, w3, m_.gs_rbm[k]);
-            if (k == 1 && !report_progress(705, 755, "Reconstructing image (2 of 4)...")) return false;
+            run_pconv_rb(buf_b_.data(), h2, w2, m_.gs_rb0);
+            if (!report_progress(810, 860, "Reconstructing image (3 of 4)...")) return false;
+            run_pconv_rb(buf_b_.data(), h2, w2, m_.gs_rb1);
+            if (!report_progress(860, 980, "Reconstructing image (4 of 4)...")) return false;
+
+            int32_t h1 = h2 * 2, w1 = w2 * 2;
+            buf_a_.resize((size_t)h1 * w1 * 96);
+            run_deconv2x2_up(buf_b_.data(), h2, w2, 96, m_.gs_u2, buf_a_.data());
+            if (is_cancelled()) return false;
+            run_pconv_rb(buf_a_.data(), h1, w1, m_.gs_rb2);
+            if (!report_progress(920, 980, "Reconstructing image (4 of 4)...")) return false;
+            run_pconv_rb(buf_a_.data(), h1, w1, m_.gs_rb3);
+            if (is_cancelled()) return false;
+
+            run_deconv4x4_up_u8(buf_a_.data(), h1, w1, orig_w, orig_h, output_bgra, out_rgba);
+            return true;
         }
-        if (!report_progress(755, 860, "Reconstructing image (3 of 4)...")) return false;
 
-        int32_t h2 = h3 * 2, w2 = w3 * 2;
-        buf_b_.resize((size_t)h2 * w2 * 192);
-        run_deconv2x2_up(buf_a_.data(), h3, w3, 192, m_.gs_u1, buf_b_.data());
-        if (is_cancelled()) return false;
-        run_pconv_rb(buf_b_.data(), h2, w2, m_.gs_rb0);
-        if (!report_progress(810, 860, "Reconstructing image (3 of 4)...")) return false;
-        run_pconv_rb(buf_b_.data(), h2, w2, m_.gs_rb1);
-        if (!report_progress(860, 980, "Reconstructing image (4 of 4)...")) return false;
+        // Exact bit-identical band-tiled CPU g_s (±4 latent row = ±64 px halo, caps RAM < 1.8 GB even on 100+ MP!)
+        int32_t pad_t = (Hp - (int32_t)orig_h) / 2;
+        const int32_t HALO_LY = (int32_t)((m_.hdr.g_mid_blocks + 3u) / 2u) + 1;
+        int32_t band_Hy = calc_band_hy(Hy, Wp, 12000000ull, HALO_LY, force_tile_g_);
+        int32_t num_bands = (Hy + band_Hy - 1) / band_Hy;
 
-        int32_t h1 = h2 * 2, w1 = w2 * 2;
-        buf_a_.resize((size_t)h1 * w1 * 96);
-        run_deconv2x2_up(buf_b_.data(), h2, w2, 96, m_.gs_u2, buf_a_.data());
-        if (is_cancelled()) return false;
-        run_pconv_rb(buf_a_.data(), h1, w1, m_.gs_rb2);
-        if (!report_progress(920, 980, "Reconstructing image (4 of 4)...")) return false;
-        run_pconv_rb(buf_a_.data(), h1, w1, m_.gs_rb3);
-        if (is_cancelled()) return false;
+        for (int32_t bi = 0; bi < num_bands; ++bi) {
+            int32_t ly0 = bi * band_Hy;
+            int32_t ly1 = std::min(Hy, ly0 + band_Hy);
+            int32_t y0 = ly0 * 16, y1 = ly1 * 16;
 
-        run_deconv4x4_up_u8(buf_a_.data(), h1, w1, orig_w, orig_h, output_bgra, out_rgba);
+            int32_t out_y0 = std::clamp(y0 - pad_t, 0, (int32_t)orig_h);
+            int32_t out_y1 = std::clamp(y1 - pad_t, out_y0, (int32_t)orig_h);
+            uint32_t band_orig_h = (uint32_t)(out_y1 - out_y0);
+            if (band_orig_h == 0u) continue;
+
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "Reconstructing image (%d of %d)...", bi + 1, num_bands);
+            int32_t pm  = 650 + (int32_t)((330ll * bi) / num_bands);
+            int32_t cap = 650 + (int32_t)((330ll * (bi + 1)) / num_bands);
+            if (!report_progress(pm, cap, lbl)) return false;
+
+            int32_t top_lh = (ly0 > 0) ? std::min(ly0, HALO_LY) : 0;
+            int32_t bot_lh = (ly1 < Hy) ? std::min(Hy - ly1, HALO_LY) : 0;
+            int32_t in_ly0 = ly0 - top_lh;
+            int32_t in_ly1 = ly1 + bot_lh;
+            int32_t bHy = in_ly1 - in_ly0;
+            int32_t bh3 = bHy * 2, w3 = Wy * 2;
+            int32_t bh2 = bh3 * 2, w2 = w3 * 2;
+            int32_t bh1 = bh2 * 2, w1 = w2 * 2;
+
+            buf_a_.resize((size_t)bh3 * w3 * 384);
+            run_deconv2x2_up(y_hat + (size_t)in_ly0 * Wy * 320, bHy, Wy, 384, m_.gs_u0, buf_a_.data());
+            for (size_t k = 0; k < m_.gs_rbm.size(); ++k) {
+                if (is_cancelled()) return false;
+                run_pconv_rb(buf_a_.data(), bh3, w3, m_.gs_rbm[k]);
+            }
+            if (is_cancelled()) return false;
+
+            buf_b_.resize((size_t)bh2 * w2 * 192);
+            run_deconv2x2_up(buf_a_.data(), bh3, w3, 192, m_.gs_u1, buf_b_.data());
+            if (is_cancelled()) return false;
+            run_pconv_rb(buf_b_.data(), bh2, w2, m_.gs_rb0);
+            if (is_cancelled()) return false;
+            run_pconv_rb(buf_b_.data(), bh2, w2, m_.gs_rb1);
+            if (is_cancelled()) return false;
+
+            buf_a_.resize((size_t)bh1 * w1 * 96);
+            run_deconv2x2_up(buf_b_.data(), bh2, w2, 96, m_.gs_u2, buf_a_.data());
+            if (is_cancelled()) return false;
+            run_pconv_rb(buf_a_.data(), bh1, w1, m_.gs_rb2);
+            if (is_cancelled()) return false;
+            run_pconv_rb(buf_a_.data(), bh1, w1, m_.gs_rb3);
+            if (is_cancelled()) return false;
+
+            int32_t band_pad_t = pad_t + out_y0 - in_ly0 * 16;
+            run_deconv4x4_up_u8(buf_a_.data(), bh1, w1, orig_w, band_orig_h, output_bgra,
+                                out_rgba + (size_t)out_y0 * orig_w * 4u, band_pad_t);
+        }
         return true;
     }
 
@@ -1244,9 +1419,14 @@ public:
         uint32_t Hp = (h + p - 1) / p * p;
         uint32_t Wp = (w + p - 1) / p * p;
 
+        const bool huge_ram = ((uint64_t)Hp * (uint64_t)Wp > 16000000ull);
         // 1. Fused uint8 RGB -> g_a & h_a
         if (!report_progress(1, 135, "Analyzing image (1 of 4)...")) { err = "Cancelled by user"; return false; }
-        if (!run_g_a_u8(rgb, w, h, stride, (int32_t)Hp, (int32_t)Wp, y_buf_)) { err = "Cancelled by user"; return false; }
+        if (!run_g_a_u8(rgb, w, h, stride, (int32_t)Hp, (int32_t)Wp, y_buf_)) {
+            if (huge_ram) release_large_scratch();
+            err = "Cancelled by user"; return false;
+        }
+        if (huge_ram) { free_vec(buf_a_); free_vec(buf_b_); free_vec(tmp1_); }
         prof.mark("g_a");
         if (!report_progress(350, 375, "Encoding hyperprior...")) { err = "Cancelled by user"; return false; }
 
@@ -1396,6 +1576,7 @@ public:
         }
 
         out.y_stream = enc_y_.flush(m_.cdf_y);
+        if (huge_ram) release_large_scratch();
         prof.mark("y_flush");
         prof.dump();
         return true;
@@ -1538,10 +1719,20 @@ public:
         }
 
         // 3. Fused g_s + deconv4x4_up + crop -> direct RGBA8/BGRA8!
+        const bool huge_ram = ((uint64_t)Hy * 16ull * (uint64_t)Wy * 16ull > 16000000ull);
+        if (huge_ram) {
+            // Free multi-GB s3 context RAM before g_s bands run (keeps 100+ MP inside 16 GB laptops!)
+            free_vec(common_buf_); free_vec(ctx_next_); free_vec(ctx_out_); free_vec(ctx_new_);
+            free_vec(yhat_s1_); free_vec(yhat_s2_); free_vec(adp_960_);
+            free_vec(attn_q_); free_vec(attn_k_); free_vec(attn_v_); free_vec(attn_o_);
+            free_vec(q_u8_raw_); q_u8_ptr_ = nullptr; free_vec(a_scale_); free_vec(a_center_);
+        }
         out_rgba.resize((size_t)orig_w * orig_h * 4u);
         if (!run_g_s_u8(yhat_s3_.data(), Hy, Wy, orig_w, orig_h, output_bgra, out_rgba.data())) {
+            if (huge_ram) release_large_scratch();
             err = "Cancelled by user"; return false;
         }
+        if (huge_ram) release_large_scratch();
         report_progress(980, 995, "Saving decoded image...");
         prof.mark("g_s+crop");
         prof.dump();
@@ -1565,6 +1756,7 @@ private:
     CpuIsa isa_ = CpuIsa::AVX2;
     GemmStripFn gemm_ = nullptr;
     std::vector<ThreadScratch> tls_;
+    bool force_tile_g_ = false;
 
     // Reusable persistent arenas (zero per-frame malloc/page-faults!)
     std::vector<uint8_t> q_u8_raw_;

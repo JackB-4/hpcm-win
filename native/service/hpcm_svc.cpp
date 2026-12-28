@@ -989,7 +989,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                         wchar_t wshm[64] = {};
                         MultiByteToWideChar(CP_UTF8, 0, shm_name, -1, wshm, 64);
 
-                        HANDLE hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, sec.ptr(), PAGE_READWRITE, 0, (DWORD)nbytes, wshm);
+                        HANDLE hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, sec.ptr(), PAGE_READWRITE,
+                                                         (DWORD)((uint64_t)nbytes >> 32), (DWORD)((uint64_t)nbytes & 0xFFFFFFFFull), wshm);
                         if (hMap) {
                             void* view = MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, nbytes);
                             if (view) {

@@ -478,9 +478,11 @@ public:
     }
 
     void run_conv4x4_down_u8(const uint8_t* rgb, uint32_t orig_w, uint32_t orig_h, uint32_t stride,
-                             int32_t Hp, int32_t Wp, float* out) {
+                             int32_t Hp, int32_t Wp, float* out,
+                             int32_t in_y0 = 0, int32_t pad_t_override = -1) {
         int32_t Ho = Hp / 2, Wo = Wp / 2;
-        int32_t pad_l = (Wp - (int32_t)orig_w) / 2, pad_t = (Hp - (int32_t)orig_h) / 2;
+        int32_t pad_l = (Wp - (int32_t)orig_w) / 2;
+        int32_t pad_t = (pad_t_override >= 0) ? pad_t_override : ((Hp - (int32_t)orig_h) / 2);
         const float* wt = m_.ga_c0_w, *bi = m_.ga_c0_b;
         const float inv255 = 1.0f / 255.0f;
         pool_.parallel_for(Ho, [&](int32_t, int32_t ys, int32_t ye) {
@@ -489,7 +491,7 @@ public:
                 for (int32_t xo = 0; xo < Wo; ++xo) {
                     int idx = 0;
                     for (int ky = 0; ky < 4; ++ky) {
-                        int32_t iy = yo * 2 - 1 + ky - pad_t;
+                        int32_t iy = yo * 2 - 1 + ky + in_y0 - pad_t;
                         bool y_ok = (iy >= 0 && iy < (int32_t)orig_h);
                         const uint8_t* rp = y_ok ? (rgb + (size_t)iy * stride) : nullptr;
                         for (int kx = 0; kx < 4; ++kx) {
@@ -516,9 +518,11 @@ public:
     }
 
     void run_deconv4x4_up_u8(const float* in, int32_t H, int32_t W,
-                             uint32_t orig_w, uint32_t orig_h, bool output_bgra, uint8_t* out_rgba) {
+                             uint32_t orig_w, uint32_t orig_h, bool output_bgra, uint8_t* out_rgba,
+                             int32_t pad_t_override = -1) {
         int32_t Hp = H * 2, Wp = W * 2;
-        int32_t pad_l = (Wp - (int32_t)orig_w) / 2, pad_t = (Hp - (int32_t)orig_h) / 2;
+        int32_t pad_l = (Wp - (int32_t)orig_w) / 2;
+        int32_t pad_t = (pad_t_override >= 0) ? pad_t_override : ((Hp - (int32_t)orig_h) / 2);
         const float* wt = m_.gs_cl_w;
         const float b0 = m_.gs_cl_b[0], b1 = m_.gs_cl_b[1], b2 = m_.gs_cl_b[2];
         pool_.parallel_for((int32_t)orig_h, [&](int32_t, int32_t ys, int32_t ye) {
@@ -841,35 +845,98 @@ public:
         }
     }
 
+    static int32_t calc_band_hy(int32_t Hy, int32_t Wp, uint64_t max_band_px, int32_t halo_ly, bool force_tile) {
+        if (force_tile) {
+            int32_t b = std::max(4, std::min(Hy / 2, 16));
+            b = std::max(4, (b / 4) * 4);
+            return std::min(Hy, b);
+        }
+        uint64_t total_hy = max_band_px / (16ull * (uint64_t)std::max(1, Wp));
+        uint64_t pad2 = (uint64_t)(2 * halo_ly);
+        int32_t out_hy = (total_hy > pad2 + 4ull) ? (int32_t)(total_hy - pad2) : 4;
+        out_hy = std::max(4, (out_hy / 4) * 4);
+        return std::min(Hy, out_hy);
+    }
+
+    template <typename T>
+    static void free_vec(std::vector<T>& v) { std::vector<T>().swap(v); }
+
+    void release_large_scratch() {
+        free_vec(q_u8_); free_vec(a_scale_); free_vec(a_center_);
+        free_vec(tmp1_); free_vec(buf_a_); free_vec(buf_b_);
+        free_vec(attn_q_); free_vec(attn_k_); free_vec(attn_v_); free_vec(attn_o_);
+        free_vec(y_buf_); free_vec(z_buf_); free_vec(common_buf_);
+        free_vec(y_s1_); free_vec(y_s2_);
+        free_vec(ctx_next_); free_vec(ctx_out_); free_vec(ctx_new_);
+        free_vec(yhat_s1_); free_vec(yhat_s2_); free_vec(yhat_s3_); free_vec(adp_960_);
+    }
+
     bool encode(const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t stride, EncodedStreams& out, std::string& err) override {
         const uint32_t p = 256;
         uint32_t Hp = (h + p - 1) / p * p, Wp = (w + p - 1) / p * p;
         int32_t h1 = Hp / 2, w1 = Wp / 2, h2 = h1 / 2, w2 = w1 / 2, h3 = h2 / 2, w3 = w2 / 2;
         int32_t Hy = h3 / 2, Wy = w3 / 2, H2 = Hy / 2, W2 = Wy / 2, H4 = Hy / 4, W4 = Wy / 4;
+        const bool force_tile = (std::getenv("HPCM_FORCE_TILE_G") != nullptr);
+        const bool huge_ram = ((uint64_t)Hp * (uint64_t)Wp > 16000000ull);
+        const bool use_tiled = huge_ram || force_tile;
 
         if (!report_progress(1, 135, "Analyzing image (1 of 4)...")) { err = "Cancelled by user"; return false; }
-        buf_a_.resize((size_t)h1 * w1 * 96);
-        run_conv4x4_down_u8(rgb, w, h, stride, (int32_t)Hp, (int32_t)Wp, buf_a_.data());
-        if (is_cancelled()) { err = "Cancelled by user"; return false; }
-        run_pconv_rb(buf_a_.data(), h1, w1, m_.ga_rb0);
-        if (!report_progress(70, 135, "Analyzing image (1 of 4)...")) { err = "Cancelled by user"; return false; }
-        run_pconv_rb(buf_a_.data(), h1, w1, m_.ga_rb1);
-        if (!report_progress(135, 240, "Analyzing image (2 of 4)...")) { err = "Cancelled by user"; return false; }
-        buf_b_.resize((size_t)h2 * w2 * 192);
-        run_conv2x2_down(buf_a_.data(), h1, w1, 96, m_.ga_d1, buf_b_.data());
-        run_pconv_rb(buf_b_.data(), h2, w2, m_.ga_rb2);
-        if (!report_progress(190, 240, "Analyzing image (2 of 4)...")) { err = "Cancelled by user"; return false; }
-        run_pconv_rb(buf_b_.data(), h2, w2, m_.ga_rb3);
-        if (!report_progress(240, 295, "Analyzing image (3 of 4)...")) { err = "Cancelled by user"; return false; }
-        buf_a_.resize((size_t)h3 * w3 * 384);
-        run_conv2x2_down(buf_b_.data(), h2, w2, 192, m_.ga_d2, buf_a_.data());
-        for (size_t k = 0; k < m_.ga_rbm.size(); ++k) {
+        if (!use_tiled) {
+            buf_a_.resize((size_t)h1 * w1 * 96);
+            run_conv4x4_down_u8(rgb, w, h, stride, (int32_t)Hp, (int32_t)Wp, buf_a_.data());
             if (is_cancelled()) { err = "Cancelled by user"; return false; }
-            run_pconv_rb(buf_a_.data(), h3, w3, m_.ga_rbm[k]);
-            if (k == 1 && !report_progress(295, 350, "Analyzing image (4 of 4)...")) { err = "Cancelled by user"; return false; }
+            run_pconv_rb(buf_a_.data(), h1, w1, m_.ga_rb0);
+            if (!report_progress(70, 135, "Analyzing image (1 of 4)...")) { err = "Cancelled by user"; return false; }
+            run_pconv_rb(buf_a_.data(), h1, w1, m_.ga_rb1);
+            if (!report_progress(135, 240, "Analyzing image (2 of 4)...")) { err = "Cancelled by user"; return false; }
+            buf_b_.resize((size_t)h2 * w2 * 192);
+            run_conv2x2_down(buf_a_.data(), h1, w1, 96, m_.ga_d1, buf_b_.data());
+            run_pconv_rb(buf_b_.data(), h2, w2, m_.ga_rb2);
+            if (!report_progress(190, 240, "Analyzing image (2 of 4)...")) { err = "Cancelled by user"; return false; }
+            run_pconv_rb(buf_b_.data(), h2, w2, m_.ga_rb3);
+            if (!report_progress(240, 295, "Analyzing image (3 of 4)...")) { err = "Cancelled by user"; return false; }
+            buf_a_.resize((size_t)h3 * w3 * 384);
+            run_conv2x2_down(buf_b_.data(), h2, w2, 192, m_.ga_d2, buf_a_.data());
+            for (size_t k = 0; k < m_.ga_rbm.size(); ++k) {
+                if (is_cancelled()) { err = "Cancelled by user"; return false; }
+                run_pconv_rb(buf_a_.data(), h3, w3, m_.ga_rbm[k]);
+                if (k == 1 && !report_progress(295, 350, "Analyzing image (4 of 4)...")) { err = "Cancelled by user"; return false; }
+            }
+            y_buf_.resize((size_t)Hy * Wy * 320);
+            run_conv2x2_down(buf_a_.data(), h3, w3, 384, m_.ga_d3, y_buf_.data());
+        } else {
+            int32_t pad_t = ((int32_t)Hp - (int32_t)h) / 2;
+            y_buf_.resize((size_t)Hy * Wy * 320);
+            int32_t halo_ly = (int32_t)((m_.ga_rbm.size() + 3) / 2) + 1;
+            int32_t band_Hy = calc_band_hy(Hy, (int32_t)Wp, 12000000ull, halo_ly, force_tile);
+            int32_t num_bands = (Hy + band_Hy - 1) / band_Hy;
+            for (int32_t bi = 0; bi < num_bands; ++bi) {
+                int32_t ly0 = bi * band_Hy, ly1 = std::min(Hy, ly0 + band_Hy);
+                int32_t top_lh = (ly0 > 0) ? std::min(ly0, halo_ly) : 0;
+                int32_t bot_lh = (ly1 < Hy) ? std::min(Hy - ly1, halo_ly) : 0;
+                int32_t in_y0 = (ly0 - top_lh) * 16, bHp = (ly1 + bot_lh) * 16 - in_y0;
+                int32_t bh1 = bHp / 2, bh2 = bh1 / 2, bh3 = bh2 / 2, bHy = bh3 / 2;
+                char lbl[64]; std::snprintf(lbl, sizeof(lbl), "Analyzing image (%d of %d)...", bi + 1, num_bands);
+                if (!report_progress(1 + (int32_t)((349ll * bi) / num_bands), 1 + (int32_t)((349ll * (bi + 1)) / num_bands), lbl)) {
+                    if (huge_ram) release_large_scratch();
+                    err = "Cancelled by user"; return false;
+                }
+                buf_a_.resize((size_t)bh1 * w1 * 96);
+                run_conv4x4_down_u8(rgb, w, h, stride, bHp, (int32_t)Wp, buf_a_.data(), in_y0, pad_t);
+                run_pconv_rb(buf_a_.data(), bh1, w1, m_.ga_rb0); run_pconv_rb(buf_a_.data(), bh1, w1, m_.ga_rb1);
+                buf_b_.resize((size_t)bh2 * w2 * 192);
+                run_conv2x2_down(buf_a_.data(), bh1, w1, 96, m_.ga_d1, buf_b_.data());
+                run_pconv_rb(buf_b_.data(), bh2, w2, m_.ga_rb2); run_pconv_rb(buf_b_.data(), bh2, w2, m_.ga_rb3);
+                buf_a_.resize((size_t)bh3 * w3 * 384);
+                run_conv2x2_down(buf_b_.data(), bh2, w2, 192, m_.ga_d2, buf_a_.data());
+                for (size_t k = 0; k < m_.ga_rbm.size(); ++k) run_pconv_rb(buf_a_.data(), bh3, w3, m_.ga_rbm[k]);
+                buf_b_.resize((size_t)bHy * Wy * 320);
+                run_conv2x2_down(buf_a_.data(), bh3, w3, 384, m_.ga_d3, buf_b_.data());
+                std::memcpy(y_buf_.data() + (size_t)ly0 * Wy * 320, buf_b_.data() + (size_t)top_lh * Wy * 320,
+                            (size_t)(ly1 - ly0) * Wy * 320 * sizeof(float));
+            }
+            if (huge_ram) { free_vec(buf_a_); free_vec(buf_b_); free_vec(tmp1_); }
         }
-        y_buf_.resize((size_t)Hy * Wy * 320);
-        run_conv2x2_down(buf_a_.data(), h3, w3, 384, m_.ga_d3, y_buf_.data());
 
         // h_a
         if (!report_progress(350, 375, "Encoding hyperprior...")) { err = "Cancelled by user"; return false; }
@@ -983,6 +1050,7 @@ public:
             if (!report_progress(kSseEncPm[step], kSseEncCap[step], kSseEncSteps[step])) { err = "Cancelled by user"; return false; }
         }
         out.y_stream = enc_y_.flush(m_.cdf_y);
+        if (huge_ram) release_large_scratch();
         return true;
     }
 
@@ -1071,29 +1139,75 @@ public:
             if (!report_progress(kSseDecPm[step], kSseDecCap[step], kSseDecSteps[step])) { err = "Cancelled by user"; return false; }
         }
 
-        int32_t h3 = Hy * 2, w3 = Wy * 2, h2 = h3 * 2, w2 = w3 * 2, h1 = h2 * 2, w1 = w2 * 2;
-        buf_a_.resize((size_t)h3 * w3 * 384);
-        run_deconv2x2_up(yhat_s3_.data(), Hy, Wy, 384, m_.gs_u0, buf_a_.data());
-        for (size_t k = 0; k < m_.gs_rbm.size(); ++k) {
-            if (is_cancelled()) { err = "Cancelled by user"; return false; }
-            run_pconv_rb(buf_a_.data(), h3, w3, m_.gs_rbm[k]);
-            if (k == 1 && !report_progress(705, 755, "Reconstructing image (2 of 4)...")) { err = "Cancelled by user"; return false; }
+        const bool force_tile = (std::getenv("HPCM_FORCE_TILE_G") != nullptr);
+        int32_t Hp = Hy * 16, Wp = Wy * 16;
+        const bool huge_ram = ((uint64_t)Hp * (uint64_t)Wp > 16000000ull);
+        const bool use_tiled = huge_ram || force_tile;
+        if (huge_ram) {
+            free_vec(common_buf_); free_vec(ctx_next_); free_vec(ctx_out_); free_vec(ctx_new_);
+            free_vec(yhat_s1_); free_vec(yhat_s2_); free_vec(adp_960_);
+            free_vec(attn_q_); free_vec(attn_k_); free_vec(attn_v_); free_vec(attn_o_);
+            free_vec(q_u8_); free_vec(a_scale_); free_vec(a_center_);
         }
-        if (!report_progress(755, 860, "Reconstructing image (3 of 4)...")) { err = "Cancelled by user"; return false; }
-        buf_b_.resize((size_t)h2 * w2 * 192);
-        run_deconv2x2_up(buf_a_.data(), h3, w3, 192, m_.gs_u1, buf_b_.data());
-        run_pconv_rb(buf_b_.data(), h2, w2, m_.gs_rb0);
-        if (!report_progress(810, 860, "Reconstructing image (3 of 4)...")) { err = "Cancelled by user"; return false; }
-        run_pconv_rb(buf_b_.data(), h2, w2, m_.gs_rb1);
-        if (!report_progress(860, 980, "Reconstructing image (4 of 4)...")) { err = "Cancelled by user"; return false; }
-        buf_a_.resize((size_t)h1 * w1 * 96);
-        run_deconv2x2_up(buf_b_.data(), h2, w2, 96, m_.gs_u2, buf_a_.data());
-        run_pconv_rb(buf_a_.data(), h1, w1, m_.gs_rb2);
-        if (!report_progress(920, 980, "Reconstructing image (4 of 4)...")) { err = "Cancelled by user"; return false; }
-        run_pconv_rb(buf_a_.data(), h1, w1, m_.gs_rb3);
-        if (is_cancelled()) { err = "Cancelled by user"; return false; }
         out_rgba.resize((size_t)orig_w * orig_h * 4u);
-        run_deconv4x4_up_u8(buf_a_.data(), h1, w1, orig_w, orig_h, output_bgra, out_rgba.data());
+        if (!use_tiled) {
+            int32_t h3 = Hy * 2, w3 = Wy * 2, h2 = h3 * 2, w2 = w3 * 2, h1 = h2 * 2, w1 = w2 * 2;
+            buf_a_.resize((size_t)h3 * w3 * 384);
+            run_deconv2x2_up(yhat_s3_.data(), Hy, Wy, 384, m_.gs_u0, buf_a_.data());
+            for (size_t k = 0; k < m_.gs_rbm.size(); ++k) {
+                if (is_cancelled()) { err = "Cancelled by user"; return false; }
+                run_pconv_rb(buf_a_.data(), h3, w3, m_.gs_rbm[k]);
+                if (k == 1 && !report_progress(705, 755, "Reconstructing image (2 of 4)...")) { err = "Cancelled by user"; return false; }
+            }
+            if (!report_progress(755, 860, "Reconstructing image (3 of 4)...")) { err = "Cancelled by user"; return false; }
+            buf_b_.resize((size_t)h2 * w2 * 192);
+            run_deconv2x2_up(buf_a_.data(), h3, w3, 192, m_.gs_u1, buf_b_.data());
+            run_pconv_rb(buf_b_.data(), h2, w2, m_.gs_rb0);
+            if (!report_progress(810, 860, "Reconstructing image (3 of 4)...")) { err = "Cancelled by user"; return false; }
+            run_pconv_rb(buf_b_.data(), h2, w2, m_.gs_rb1);
+            if (!report_progress(860, 980, "Reconstructing image (4 of 4)...")) { err = "Cancelled by user"; return false; }
+            buf_a_.resize((size_t)h1 * w1 * 96);
+            run_deconv2x2_up(buf_b_.data(), h2, w2, 96, m_.gs_u2, buf_a_.data());
+            run_pconv_rb(buf_a_.data(), h1, w1, m_.gs_rb2);
+            if (!report_progress(920, 980, "Reconstructing image (4 of 4)...")) { err = "Cancelled by user"; return false; }
+            run_pconv_rb(buf_a_.data(), h1, w1, m_.gs_rb3);
+            if (is_cancelled()) { err = "Cancelled by user"; return false; }
+            run_deconv4x4_up_u8(buf_a_.data(), h1, w1, orig_w, orig_h, output_bgra, out_rgba.data());
+        } else {
+            int32_t pad_t = (Hp - (int32_t)orig_h) / 2;
+            int32_t halo_ly = (int32_t)((m_.gs_rbm.size() + 3) / 2) + 1;
+            int32_t band_Hy = calc_band_hy(Hy, Wp, 12000000ull, halo_ly, force_tile);
+            int32_t num_bands = (Hy + band_Hy - 1) / band_Hy;
+            for (int32_t bi = 0; bi < num_bands; ++bi) {
+                int32_t ly0 = bi * band_Hy, ly1 = std::min(Hy, ly0 + band_Hy);
+                int32_t out_y0 = std::clamp(ly0 * 16 - pad_t, 0, (int32_t)orig_h);
+                int32_t out_y1 = std::clamp(ly1 * 16 - pad_t, out_y0, (int32_t)orig_h);
+                uint32_t band_orig_h = (uint32_t)(out_y1 - out_y0);
+                if (band_orig_h == 0u) continue;
+                char lbl[64]; std::snprintf(lbl, sizeof(lbl), "Reconstructing image (%d of %d)...", bi + 1, num_bands);
+                if (!report_progress(650 + (int32_t)((330ll * bi) / num_bands), 650 + (int32_t)((330ll * (bi + 1)) / num_bands), lbl)) {
+                    if (huge_ram) release_large_scratch();
+                    err = "Cancelled by user"; return false;
+                }
+                int32_t top_lh = (ly0 > 0) ? std::min(ly0, halo_ly) : 0;
+                int32_t bot_lh = (ly1 < Hy) ? std::min(Hy - ly1, halo_ly) : 0;
+                int32_t in_ly0 = ly0 - top_lh, bHy = (ly1 + bot_lh) - in_ly0;
+                int32_t bh3 = bHy * 2, w3 = Wy * 2, bh2 = bh3 * 2, w2 = w3 * 2, bh1 = bh2 * 2, w1 = w2 * 2;
+                buf_a_.resize((size_t)bh3 * w3 * 384);
+                run_deconv2x2_up(yhat_s3_.data() + (size_t)in_ly0 * Wy * 320, bHy, Wy, 384, m_.gs_u0, buf_a_.data());
+                for (size_t k = 0; k < m_.gs_rbm.size(); ++k) run_pconv_rb(buf_a_.data(), bh3, w3, m_.gs_rbm[k]);
+                buf_b_.resize((size_t)bh2 * w2 * 192);
+                run_deconv2x2_up(buf_a_.data(), bh3, w3, 192, m_.gs_u1, buf_b_.data());
+                run_pconv_rb(buf_b_.data(), bh2, w2, m_.gs_rb0); run_pconv_rb(buf_b_.data(), bh2, w2, m_.gs_rb1);
+                buf_a_.resize((size_t)bh1 * w1 * 96);
+                run_deconv2x2_up(buf_b_.data(), bh2, w2, 96, m_.gs_u2, buf_a_.data());
+                run_pconv_rb(buf_a_.data(), bh1, w1, m_.gs_rb2); run_pconv_rb(buf_a_.data(), bh1, w1, m_.gs_rb3);
+                int32_t band_pad_t = pad_t + out_y0 - in_ly0 * 16;
+                run_deconv4x4_up_u8(buf_a_.data(), bh1, w1, orig_w, band_orig_h, output_bgra,
+                                    out_rgba.data() + (size_t)out_y0 * orig_w * 4u, band_pad_t);
+            }
+        }
+        if (huge_ram) release_large_scratch();
         report_progress(980, 995, "Saving decoded image...");
         return true;
     }

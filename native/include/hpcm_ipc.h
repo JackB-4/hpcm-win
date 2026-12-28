@@ -22,8 +22,8 @@ static constexpr uint32_t IPC_PROG_MAGIC = 0x50435048u; // "HPCP"
 // Optional request flag bit 31: stream IpcProgressPacket frames before IpcRespHeader
 static constexpr uint32_t IPC_FLAG_STREAM_PROGRESS = 0x80000000u;
 
-// Max IPC payload (512 MB handles up to ~170 MP RGB8 photos cleanly through the warm service!)
-static constexpr uint32_t IPC_MAX_PAYLOAD = 512u * 1024u * 1024u;
+// Max IPC payload (1 GiB handles up to ~256 MP RGB8/RGBA8 photos cleanly through the warm service!)
+static constexpr uint32_t IPC_MAX_PAYLOAD = 1024u * 1024u * 1024u;
 
 enum IpcCommand : uint32_t {
     CMD_PING   = 1,

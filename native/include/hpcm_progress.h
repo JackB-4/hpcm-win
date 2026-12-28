@@ -215,6 +215,21 @@ public:
                 }
                 return;
             }
+            if (std::strncmp(stage_utf8, "@RESET:", 7) == 0) {
+                std::lock_guard<std::mutex> lk(mtx_);
+                compute_started_ = false;
+                item_real_m_ = 0.0;
+                item_last_real_m_ = 0.0;
+                item_cap_m_ = 0.0;
+                item_disp_m_ = 0.0;
+                ewma_rate_ = 0.0;
+                live_rate_ = 0.0;
+                t_compute_start_ = 0.0;
+                t_last_real_ = 0.0;
+                if (stage_utf8[7] != '\0') line2_ = utf8_to_wide_local(stage_utf8 + 7);
+                dirty_ = true;
+                return;
+            }
         }
         update(permille, cap_permille, utf8_to_wide_local(stage_utf8));
     }
