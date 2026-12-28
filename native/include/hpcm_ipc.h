@@ -1,24 +1,30 @@
 #pragma once
-// Local Named Pipe + Shared Memory IPC protocol between hpcm_wic.dll / hpcm.exe and hpcm_svc.exe.
-// Keeps quantized model weights warm in GPU VRAM / RAM for instant (<100ms) photo browsing!
+// Local Named Pipe + Shared Memory IPC protocol between hpcm_wic.dll / hpcm_gui.exe / hpcm.exe and hpcm_svc.exe.
+// Keeps quantized model weights warm in GPU VRAM / RAM for instant (<100ms) photo browsing,
+// and supports streaming 0-100% stage progress packets back to UI clients!
 
 #define NOMINMAX
 #include <windows.h>
 #include <sddl.h>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace hpcm_ipc {
 
 static constexpr const wchar_t* PIPE_NAME = L"\\\\.\\pipe\\HPCMCodecSvc_v2";
-static constexpr uint32_t IPC_MAGIC = 0x48504332u; // "HPC2"
+static constexpr uint32_t IPC_MAGIC      = 0x48504332u; // "HPC2"
+static constexpr uint32_t IPC_PROG_MAGIC = 0x50435048u; // "HPCP"
+
+// Optional request flag bit 31: stream IpcProgressPacket frames before IpcRespHeader
+static constexpr uint32_t IPC_FLAG_STREAM_PROGRESS = 0x80000000u;
 
 enum IpcCommand : uint32_t {
     CMD_PING   = 1,
     CMD_DECODE = 2, // payload: .hpcm bytes -> response: shared-memory section name + w, h, stats
-    CMD_ENCODE = 3, // payload: Header + RGB bytes -> response: .hpcm bytes
+    CMD_ENCODE = 3, // payload: RGB bytes   -> response: .hpcm bytes
     CMD_STOP   = 4,
 };
 
@@ -26,16 +32,23 @@ enum IpcCommand : uint32_t {
 struct IpcReqHeader {
     uint32_t magic;
     uint32_t cmd;
-    uint32_t flags;       // DECODE: bit0 = output_bgra; ENCODE: thumb_max_dim
+    uint32_t flags;       // DECODE: bit0 = output_bgra, bit31 = stream progress; ENCODE: low16 = thumb_max_dim, bit31 = stream progress
     uint32_t payload_len;
     uint64_t model_hash;  // 0 = default model
     uint32_t width;       // used by ENCODE
     uint32_t height;      // used by ENCODE
 };
 
+struct IpcProgressPacket {
+    uint32_t magic;       // IPC_PROG_MAGIC
+    int32_t  pct;         // 0..100
+    int32_t  cap_pct;     // pct..100
+    char     stage[52];   // null-terminated ASCII stage label
+};
+
 struct IpcRespHeader {
     uint32_t magic;
-    int32_t  status;      // 0 = ok, non-zero = error
+    int32_t  status;      // 0 = ok, -99 = cancelled, other non-zero = error
     uint32_t width;
     uint32_t height;
     uint32_t payload_len; // bytes following header (error msg, or .hpcm bytes, or 0 if shm used)
@@ -46,6 +59,9 @@ struct IpcRespHeader {
     char     device_name[96];
 };
 #pragma pack(pop)
+
+// Client progress callback: return true to continue, false to cancel (closes pipe immediately)
+using ClientProgressFn = std::function<bool(int32_t pct, int32_t cap_pct, const char* stage)>;
 
 inline bool write_exact(HANDLE h, const void* buf, size_t n) {
     const uint8_t* p = (const uint8_t*)buf;
@@ -67,6 +83,31 @@ inline bool read_exact(HANDLE h, void* buf, size_t n) {
         p += rd; n -= rd;
     }
     return true;
+}
+
+// Read zero or more IpcProgressPacket frames until the final IpcRespHeader arrives
+inline bool read_response_with_progress(HANDLE hPipe, IpcRespHeader& resp, const ClientProgressFn& cb, bool* out_cancelled = nullptr) {
+    while (true) {
+        uint32_t magic = 0;
+        if (!read_exact(hPipe, &magic, sizeof(magic))) return false;
+        if (magic == IPC_PROG_MAGIC) {
+            IpcProgressPacket pkt = {};
+            pkt.magic = magic;
+            if (!read_exact(hPipe, reinterpret_cast<uint8_t*>(&pkt) + sizeof(magic), sizeof(pkt) - sizeof(magic))) {
+                return false;
+            }
+            pkt.stage[sizeof(pkt.stage) - 1] = '\0';
+            if (cb && !cb(pkt.pct, pkt.cap_pct, pkt.stage)) {
+                if (out_cancelled) *out_cancelled = true;
+                return false;
+            }
+            continue;
+        }
+        if (magic != IPC_MAGIC) return false;
+        resp = {};
+        resp.magic = magic;
+        return read_exact(hPipe, reinterpret_cast<uint8_t*>(&resp) + sizeof(magic), sizeof(resp) - sizeof(magic));
+    }
 }
 
 // Create SECURITY_ATTRIBUTES allowing current user + AppContainer (Windows 11 Photos sandbox) access
@@ -91,19 +132,32 @@ struct AppContainerSecurity {
     SECURITY_ATTRIBUTES* ptr() { return valid ? &sa : nullptr; }
 };
 
+// Open the warm service pipe, waiting briefly if another client just finished a request
+inline HANDLE open_pipe_retry(DWORD wait_ms = 500) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        HANDLE h = CreateFileW(PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) return h;
+        if (GetLastError() != ERROR_PIPE_BUSY) return INVALID_HANDLE_VALUE;
+        if (!WaitNamedPipeW(PIPE_NAME, wait_ms)) return INVALID_HANDLE_VALUE;
+    }
+    return INVALID_HANDLE_VALUE;
+}
+
 // Client helper: try decoding via warm background service (returns false if service unavailable -> fallback in-proc)
 inline bool client_decode_via_service(
     const uint8_t* hpcm_data, size_t hpcm_size, bool output_bgra,
     std::vector<uint8_t>& out_pixels, uint32_t& out_w, uint32_t& out_h,
-    double* out_ms = nullptr, bool* out_gpu = nullptr)
+    double* out_ms = nullptr, bool* out_gpu = nullptr,
+    const ClientProgressFn& progress_cb = nullptr, bool* out_cancelled = nullptr)
 {
-    HANDLE hPipe = CreateFileW(PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (out_cancelled) *out_cancelled = false;
+    HANDLE hPipe = open_pipe_retry();
     if (hPipe == INVALID_HANDLE_VALUE) return false;
 
     IpcReqHeader req = {};
     req.magic = IPC_MAGIC;
     req.cmd = CMD_DECODE;
-    req.flags = output_bgra ? 1u : 0u;
+    req.flags = (output_bgra ? 1u : 0u) | (progress_cb ? IPC_FLAG_STREAM_PROGRESS : 0u);
     req.payload_len = (uint32_t)hpcm_size;
 
     if (!write_exact(hPipe, &req, sizeof(req)) || !write_exact(hPipe, hpcm_data, hpcm_size)) {
@@ -112,7 +166,8 @@ inline bool client_decode_via_service(
     }
 
     IpcRespHeader resp = {};
-    if (!read_exact(hPipe, &resp, sizeof(resp)) || resp.magic != IPC_MAGIC || resp.status != 0) {
+    if (!read_response_with_progress(hPipe, resp, progress_cb, out_cancelled) || resp.status != 0) {
+        if (resp.status == -99 && out_cancelled) *out_cancelled = true;
         CloseHandle(hPipe);
         return false;
     }
@@ -132,7 +187,6 @@ inline bool client_decode_via_service(
             }
             CloseHandle(hMap);
         }
-        // Send 1-byte ACK so server can release shared memory section cleanly
         uint8_t ack = 1;
         write_exact(hPipe, &ack, 1);
     } else if (resp.payload_len > 0) {
@@ -150,22 +204,24 @@ inline bool client_decode_via_service(
     return ok;
 }
 
-// Client helper: try encoding RGB8 via warm background service (returns false if unavailable -> fallback in-proc)
+// Client helper: try encoding RGB8 via warm background service (returns false if service unavailable -> fallback in-proc)
 inline bool client_encode_via_service(
     const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t thumb_max_dim,
     std::vector<uint8_t>& out_hpcm,
-    double* out_ms = nullptr, bool* out_gpu = nullptr)
+    double* out_ms = nullptr, bool* out_gpu = nullptr,
+    const ClientProgressFn& progress_cb = nullptr, bool* out_cancelled = nullptr)
 {
+    if (out_cancelled) *out_cancelled = false;
     size_t rgb_bytes = (size_t)w * h * 3;
     if (!rgb || w == 0 || h == 0 || rgb_bytes > 128u * 1024 * 1024) return false;
 
-    HANDLE hPipe = CreateFileW(PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE hPipe = open_pipe_retry();
     if (hPipe == INVALID_HANDLE_VALUE) return false;
 
     IpcReqHeader req = {};
     req.magic = IPC_MAGIC;
     req.cmd = CMD_ENCODE;
-    req.flags = thumb_max_dim;
+    req.flags = (thumb_max_dim & 0xFFFFu) | (progress_cb ? IPC_FLAG_STREAM_PROGRESS : 0u);
     req.payload_len = (uint32_t)rgb_bytes;
     req.width = w;
     req.height = h;
@@ -176,7 +232,8 @@ inline bool client_encode_via_service(
     }
 
     IpcRespHeader resp = {};
-    if (!read_exact(hPipe, &resp, sizeof(resp)) || resp.magic != IPC_MAGIC || resp.status != 0 || resp.payload_len == 0) {
+    if (!read_response_with_progress(hPipe, resp, progress_cb, out_cancelled) || resp.status != 0 || resp.payload_len == 0) {
+        if (resp.status == -99 && out_cancelled) *out_cancelled = true;
         CloseHandle(hPipe);
         return false;
     }

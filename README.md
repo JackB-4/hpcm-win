@@ -2,7 +2,7 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/JackB-4/hpcm-win?style=flat-square&color=blue)](https://github.com/JackB-4/hpcm-win/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)](https://github.com/JackB-4/hpcm-win/releases/latest)
-[![Runtime Size](https://img.shields.io/badge/runtime-1.7%20MB-brightgreen?style=flat-square)](https://github.com/JackB-4/hpcm-win/releases/latest)
+[![Runtime Size](https://img.shields.io/badge/runtime-1.8%20MB-brightgreen?style=flat-square)](https://github.com/JackB-4/hpcm-win/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 
 **Fast, native neural image compression for Windows.**
@@ -20,9 +20,9 @@ irm https://raw.githubusercontent.com/JackB-4/hpcm-win/main/install.ps1 | iex
 ```
 
 **What this does:**
-- Installs the **~1.7 MB** native Windows runtime (`hpcm`, GUI app, background codec & rename watcher, Windows WIC codec, Explorer thumbnail handler, and MSIX Image Extension) to `%LOCALAPPDATA%\HPCM` — no Python, PyTorch, CUDA Toolkit, or Vulkan SDK required.
+- Installs the **~1.8 MB** native Windows runtime (`hpcm`, GUI app, background codec & rename watcher, Windows WIC codec, Explorer thumbnail handler, and MSIX Image Extension) to `%LOCALAPPDATA%\HPCM` — no Python, PyTorch, CUDA Toolkit, or Vulkan SDK required.
 - Downloads the built-in quantized **`HPCM.hpcmq`** model (~87 MB), trained with perceptual visual masking (MILO), DINOv2 Jacobian Lens (JLD), human-portrait data, anti-weave regularization, and exact W7×A8 quantization-aware training for `hpcm-win`.
-- Sets **Windows Photos** as the default app for `.hpcm` files, enables **rename-to-convert** (`photo.png` ↔ `photo.hpcm`), registers File Explorer thumbnails & right-click actions with a native Windows progress bar, adds `hpcm` to your `PATH`, adds **HPCM** to the Start Menu, and registers **HPCM Win** in **Settings → Installed apps**.
+- Sets **Windows Photos** as the default app for `.hpcm` files, assigns a Windows 11 photo icon to `.hpcm` files and the progress loader, enables **rename-to-convert** (`photo.png` ↔ `photo.hpcm`), registers File Explorer thumbnails & right-click actions with a live 0–100% native Windows progress bar and working Cancel button, adds `hpcm` to your `PATH`, adds **HPCM** to the Start Menu, and registers **HPCM Win** in **Settings → Installed apps**.
 - If **Windows Developer Mode** is not yet enabled, the installer opens Windows Settings directly to the Developer Mode switch and pauses so you can turn it on (or skip MSIX) before finishing.
 
 **Updating:** Run the exact same PowerShell command again anytime, run `hpcm update` from any terminal, or click **Update** in the HPCM app. Updates replace binaries and refresh the default model in-place while preserving your settings.
@@ -35,7 +35,7 @@ You can also download standalone binaries, the MSIX package, and `HPCM.hpcmq` di
 
 - **Rename to compress or decompress** — Simply rename `photo.png` (or `.jpg`, `.webp`, `.bmp`, `.tif`, `.gif`, `.heic`, `.avif`) to `photo.hpcm` in File Explorer to compress it automatically in-place — and rename `photo.hpcm` back to `.png`, `.jpg`, `.bmp`, or `.tif` to decompress it. Watches your user profile while skipping `AppData`, hidden/dot folders, `Temp`, and developer caches, using 0 MB VRAM when idle (`hpcm watch on|off|status`).
 - **Instant Windows Photos viewing & thumbnails** — Double-click any `.hpcm` image to open it directly in Microsoft Windows Photos with zero terminal flash (backed by fast zero-compression preview writes), alongside instant File Explorer thumbnails (<1 ms via embedded preview thumbnails) and right-click context menu actions with a native Windows progress dialog.
-- **Tiny footprint, zero heavy dependencies** — Complete native C++20 runtime is **1.7 MB** with no Python runtime, no CUDA Toolkit, and no Vulkan SDK DLLs shipped.
+- **Tiny footprint, zero heavy dependencies** — Complete native C++20 runtime is **1.8 MB** with no Python runtime, no CUDA Toolkit, and no Vulkan SDK DLLs shipped.
 - **High-fidelity perceptual + QAT default model** — Our built-in `HPCM.hpcmq` model runs natively in INT8 (`W7×A8`) and outperforms the official ICCV 2025 `HPCM_Large` (`λ=0.0018`) **FP32** paper model across every metric (PSNR, MS-SSIM, LPIPS, JLD-fast, and MILO MOS) on Kodak, CLIC Pro Valid, Tecnick, and real human portraits — with crisp eyes, faces, and fine textures.
 - **Native hardware matrix acceleration across every GPU vendor** — Automatically picks the fastest available GPU path at runtime:
   - **NVIDIA GPUs:** CUDA PTX INT8 Tensor Cores / DP4a (via Windows' built-in `nvcuda.dll`)

@@ -75,7 +75,7 @@ $localZip = ""
 
 if ($LocalBuildDir) {
     $LocalBuildDir = (Resolve-Path $LocalBuildDir).Path
-    $targetTag = "v2.5.0-local"
+    $targetTag = "v2.5.1-local"
     $localZip = Join-Path $LocalBuildDir "hpcm-win-x64.zip"
     if (-not (Test-Path $localZip)) { throw "Local release zip not found: $localZip" }
     Write-Step "Installing from local build: $LocalBuildDir"
@@ -86,7 +86,7 @@ if ($LocalBuildDir) {
     } else {
         "https://api.github.com/repos/$Repo/releases/tags/$Version"
     }
-    $headers = @{ "User-Agent" = "HPCM-Installer/2.4.0"; "Accept" = "application/vnd.github+json" }
+    $headers = @{ "User-Agent" = "HPCM-Installer/2.5.1"; "Accept" = "application/vnd.github+json" }
     $rel = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 30
     $targetTag = [string]$rel.tag_name
     $zipAsset = $rel.assets | Where-Object { $_.name -eq "hpcm-win-x64.zip" } | Select-Object -First 1
@@ -151,6 +151,12 @@ if ($needBinaryInstall) {
                 }
             }
             Copy-Item -Force $item.FullName $dst
+        }
+        $pkgAssets = Join-Path $extractDir "Assets"
+        if (Test-Path $pkgAssets) {
+            $dstAssets = Join-Path $BinDir "Assets"
+            New-Item -ItemType Directory -Force -Path $dstAssets | Out-Null
+            Copy-Item -Force (Join-Path $pkgAssets "*") $dstAssets -ErrorAction SilentlyContinue
         }
         Set-Content -Path $VersionFile -Value $targetTag -Encoding ASCII -NoNewline
         Write-Ok "Installed native runtime ($targetTag)"
@@ -361,15 +367,18 @@ Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\open\command" 
 # Secondary context menu actions for .hpcm
 New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\OpenInHPCM\command" -Force | Out-Null
 Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\OpenInHPCM"         -Name "(default)" -Value "Open in HPCM App"
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\OpenInHPCM"         -Name "Icon"      -Value "`"$guiExe`",0"
 Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\OpenInHPCM\command" -Name "(default)" -Value "`"$guiExe`" --gui `"%1`""
 
 New-Item -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG\command" -Force | Out-Null
 Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG"         -Name "(default)" -Value "Convert to PNG (HPCM)"
+Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG"         -Name "Icon"      -Value "`"$guiExe`",0"
 Set-ItemProperty -Path "HKCU:\Software\Classes\HPCM.Image.2\shell\ConvertToPNG\command" -Name "(default)" -Value "`"$guiExe`" --decode `"%1`""
 
 # Context menu on standard images -> Compress to .hpcm (uses native Windows progress dialog, zero terminal window!)
 New-Item -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM\command" -Force | Out-Null
 Set-ItemProperty -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM"         -Name "(default)" -Value "Compress to .hpcm (HPCM)"
+Set-ItemProperty -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM"         -Name "Icon"      -Value "`"$guiExe`",0"
 Set-ItemProperty -Path "HKCU:\Software\Classes\SystemFileAssociations\image\shell\CompressWithHPCM\command" -Name "(default)" -Value "`"$guiExe`" --encode `"%1`""
 
 # Scrub stale legacy v1/v2.2 Explorer .hpcm overrides (e.g. HPCMTool.hpcm / console hpcm.exe) so double-click ALWAYS uses silent Photos launcher!
@@ -438,8 +447,9 @@ Set-ItemProperty -Path $arpKey -Name "NoModify"             -Type DWord -Value 1
 Set-ItemProperty -Path $arpKey -Name "NoRepair"             -Type DWord -Value 1
 Write-Ok "Registered in Windows Settings -> Installed apps (one-click uninstall)"
 
-# Notify Windows Explorer of PATH & file association updates
+# Notify Windows Explorer of PATH & file association updates (and refresh icon cache for new .hpcm icon)
 Broadcast-ShellAndEnvChange
+try { & ie4uinit.exe -show 2>$null | Out-Null } catch {}
 
 # Create Start Menu shortcut for native GUI
 try {
@@ -447,8 +457,9 @@ try {
     $ws = New-Object -ComObject WScript.Shell
     $sc = $ws.CreateShortcut((Join-Path $startMenu "HPCM.lnk"))
     $sc.TargetPath = $guiExe
+    $sc.IconLocation = "$guiExe,0"
     $sc.WorkingDirectory = $BinDir
-    $sc.Description = "HPCM v2.4 Neural Image Codec"
+    $sc.Description = "HPCM v2.5 Neural Image Codec"
     $sc.Save()
     Write-Ok "Created Start Menu shortcut (HPCM)"
 } catch {}

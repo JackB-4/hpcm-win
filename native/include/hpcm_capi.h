@@ -56,10 +56,15 @@ typedef struct HpcmFileInfo {
     char     model_name[48];
 } HpcmFileInfo;
 
+// Optional progress callback: pct in [0, 100], cap_pct in [pct, 100] (soft ceiling for smooth UI easing),
+// stage is a short ASCII status string. Return 0 to continue, non-zero to request cancellation.
+typedef int32_t (*HpcmProgressFn)(int32_t pct, int32_t cap_pct, const char* stage, void* user_data);
+
 // Create a codec context loaded from a .hpcmq quantized model file.
 // Returns NULL on failure (call hpcm_last_error()).
 HPCM_API HpcmContext* hpcm_create(const char* model_hpcmq_path, HpcmDevice device, int32_t num_threads);
 HPCM_API void         hpcm_destroy(HpcmContext* ctx);
+HPCM_API void         hpcm_set_progress_callback(HpcmContext* ctx, HpcmProgressFn fn, void* user_data);
 
 // Query active device info ("NVIDIA GeForce RTX 3070 (D3D12 SM6.4)" or "CPU AVX2 (16T)")
 HPCM_API int32_t      hpcm_is_gpu(const HpcmContext* ctx);

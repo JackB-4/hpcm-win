@@ -680,7 +680,7 @@ HRESULT register_codec(HKEY root) {
 
     set_reg_sz(root, kDec.c_str(), L"Author", L"HPCM Win");
     set_reg_sz(root, kDec.c_str(), L"FriendlyName", L"HPCM Neural Image Decoder");
-    set_reg_sz(root, kDec.c_str(), L"Version", L"2.5.0.0");
+    set_reg_sz(root, kDec.c_str(), L"Version", L"2.5.1.0");
     set_reg_sz(root, kDec.c_str(), L"SpecVersion", L"1.0.0.0");
     set_reg_sz(root, kDec.c_str(), L"Vendor", vendorGuid);
     set_reg_sz(root, kDec.c_str(), L"ContainerFormat", fmtGuid);

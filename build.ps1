@@ -39,9 +39,16 @@ function Invoke-MSVC([string]$Title, [string]$Cmd) {
 
 $inc = "/I`"$native\include`" /I`"$native\core`""
 # Universal x64 baseline (NO /arch:AVX2) so binaries launch crash-free on EVERY 64-bit Windows CPU since 2003!
-$cflags      = "/nologo /O2 /Oi /EHsc /std:c++20 /MD /DNDEBUG $inc"
+# /utf-8 ensures all Unicode literals (em-dash, arrows, filenames) render cleanly with zero mojibake!
+$cflags      = "/nologo /utf-8 /O2 /Oi /EHsc /std:c++20 /MD /DNDEBUG $inc"
 $cflagsAvx2  = "$cflags /arch:AVX2"
 $cflagsAvx5  = "$cflags /arch:AVX512"
+
+# Compile shared Win32 resource (crisp multi-res Fluent photo icon + ComCtl32 v6 / PerMonitorV2 DPI manifest)
+$resFile = Join-Path $objDir "hpcm_res.res"
+Invoke-MSVC "[1b/6] Compiling Win32 app icon & DPI/Visual-Styles manifest" (
+    "rc /nologo /fo `"$resFile`" `"$native\assets\hpcm_res.rc`""
+)
 
 # 2. Build hpcm_core.dll (Zero-bloat CUDA PTX + Vulkan XMX/WMMA + D3D12 SM6.4 + 5-tier CPU)
 Invoke-MSVC "[2/6] Building hpcm_core.dll" (
@@ -65,7 +72,7 @@ Invoke-MSVC "[3/6] Building hpcm_wic.dll" (
 # 4. Build hpcm_svc.exe (Warm background codec service + Rename-to-Convert watcher)
 Invoke-MSVC "[4/6] Building hpcm_svc.exe" (
     "cl $cflags `"$native\service\hpcm_svc.cpp`" " +
-    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_svc.exe`" /link /SUBSYSTEM:WINDOWS `"$binDir\hpcm_core.lib`" user32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib windowscodecs.lib"
+    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_svc.exe`" /link /SUBSYSTEM:WINDOWS /MANIFEST:NO `"$resFile`" `"$binDir\hpcm_core.lib`" user32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib windowscodecs.lib comctl32.lib"
 )
 
 # 5. Build hpcm.exe (CLI + Bench + OTA Updater) & hpcm_gui.exe (Native Win32 GUI + Photos Launcher)
@@ -73,7 +80,7 @@ Invoke-MSVC "[5/6] Building hpcm.exe & hpcm_gui.exe" (
     "cl $cflags `"$native\cli\hpcm_cli.cpp`" " +
     "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm.exe`" /link `"$binDir\hpcm_core.lib`" advapi32.lib ole32.lib oleaut32.lib shell32.lib windowscodecs.lib winhttp.lib && " +
     "cl $cflags `"$native\gui\hpcm_gui.cpp`" " +
-    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_gui.exe`" /link /SUBSYSTEM:WINDOWS `"$binDir\hpcm_core.lib`" user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib oleaut32.lib windowscodecs.lib advapi32.lib"
+    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_gui.exe`" /link /SUBSYSTEM:WINDOWS /MANIFEST:NO `"$resFile`" `"$binDir\hpcm_core.lib`" user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib oleaut32.lib windowscodecs.lib advapi32.lib"
 )
 
 # 6. Build MSIX Windows Image Extension package
@@ -104,6 +111,9 @@ if ($PackageRelease) {
     }
     Copy-Item (Join-Path $buildDir "HPCMImageExtension.msix") $stage -Force
     Copy-Item (Join-Path $repoRoot "native\msix\AppxManifest.xml") $stage -Force
+    $stageAssets = Join-Path $stage "Assets"
+    New-Item -ItemType Directory -Force -Path $stageAssets | Out-Null
+    Copy-Item (Join-Path $repoRoot "native\msix\Assets\*.png") $stageAssets -Force -ErrorAction SilentlyContinue
     Copy-Item (Join-Path $repoRoot "install.ps1") $stage -Force -ErrorAction SilentlyContinue
     Copy-Item (Join-Path $repoRoot "uninstall.ps1") $stage -Force -ErrorAction SilentlyContinue
     Compress-Archive -Path "$stage\*" -DestinationPath $relZip -CompressionLevel Optimal

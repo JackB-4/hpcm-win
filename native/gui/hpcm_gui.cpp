@@ -57,6 +57,7 @@ enum ControlIds : int {
 
 static constexpr UINT WM_APP_LOG = WM_APP + 1;
 static constexpr UINT WM_APP_DONE = WM_APP + 2;
+static constexpr UINT WM_APP_STATUS = WM_APP + 3;
 
 HWND g_hwnd = nullptr;
 HWND g_edIn, g_cbDev, g_chkThumb, g_edLog, g_status;
@@ -197,16 +198,24 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
     // Decode via warm background service first (~25-30ms on GPU), falling back in-proc if cold.
     // Show native Windows progress bar only if decoding exceeds 200 ms (zero flicker on fast GPU opens!).
     hpcm::ScopedWindowsProgress progress(
-        L"HPCM — Opening Image",
-        L"Decoding " + p.filename().wstring(),
+        L"HPCM - Opening Image",
+        L"Opening " + p.filename().wstring(),
         L"Preparing image for Windows Photos...",
-        200);
+        200,
+        true);
+
+    auto ipc_prog = [&progress](int32_t pct, int32_t cap, const char* stage) -> bool {
+        progress.update_utf8(pct, cap, stage);
+        return !progress.is_cancelled();
+    };
 
     std::vector<uint8_t> bgra;
     uint32_t w = 0, h = 0;
-    bool ok = hpcm_ipc::client_decode_via_service(blob.data(), blob.size(), true, bgra, w, h);
-    if (!ok) {
+    bool cancelled = false;
+    bool ok = hpcm_ipc::client_decode_via_service(blob.data(), blob.size(), true, bgra, w, h, nullptr, nullptr, ipc_prog, &cancelled);
+    if (!ok && !cancelled && !progress.is_cancelled()) {
         start_service_bg();
+        progress.update(2, 10, L"Loading neural codec...");
         HpcmFileInfo info = {};
         if (hpcm_probe_memory(blob.data(), blob.size(), &info) != 0) {
             progress.close();
@@ -221,20 +230,30 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
         }
         HpcmContext* ctx = hpcm_create(mp.c_str(), HPCM_DEVICE_AUTO, 0);
         if (ctx) {
+            hpcm_set_progress_callback(ctx, &hpcm::ScopedWindowsProgress::capi_callback, &progress);
             uint8_t* pix = nullptr;
-            if (hpcm_decode_memory(ctx, blob.data(), blob.size(), 1, &pix, &w, &h, nullptr) == 0 && pix) {
+            int32_t rc = hpcm_decode_memory(ctx, blob.data(), blob.size(), 1, &pix, &w, &h, nullptr);
+            if (rc == 0 && pix) {
                 bgra.assign(pix, pix + (size_t)w * h * 4);
                 hpcm_free(pix);
                 ok = true;
+            } else if (rc == -99) {
+                cancelled = true;
             }
             hpcm_destroy(ctx);
         }
+    }
+    if (cancelled || progress.is_cancelled()) {
+        progress.close();
+        return 0;
     }
     if (!ok) {
         progress.close();
         MessageBoxW(nullptr, L"Failed to decode .hpcm image.", L"HPCM", MB_ICONERROR);
         return 1;
     }
+
+    progress.update(95, 99, L"Opening in Windows Photos...");
 
     // Save instant uncompressed 32-bit BMP into %TEMP%\hpcm_view\<hash>\<stem>.bmp (~15 ms on 13 MP vs ~1,930 ms PNG!)
     // and prune cached previews older than 1 hour.
@@ -267,7 +286,7 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
         return 1;
     }
 
-    progress.close();
+    progress.finish();
     launch_in_windows_photos(out_bmp);
     return 0;
 }
@@ -284,10 +303,11 @@ int encode_file_with_progress(const std::wstring& in_wpath) {
     out_p.replace_extension(L".hpcm");
 
     hpcm::ScopedWindowsProgress progress(
-        L"HPCM — Compressing",
-        L"Compressing " + in_p.filename().wstring() + L" \u2192 " + out_p.filename().wstring(),
-        L"Running neural image encoder...",
-        0);
+        L"HPCM - Compressing",
+        L"Compressing " + in_p.filename().wstring() + L" -> " + out_p.filename().wstring(),
+        L"Loading image...",
+        0,
+        true);
 
     std::vector<uint8_t> rgb;
     uint32_t w = 0, h = 0;
@@ -297,11 +317,20 @@ int encode_file_with_progress(const std::wstring& in_wpath) {
         MessageBoxW(nullptr, hpcm::utf8_to_wide(err).c_str(), L"HPCM", MB_ICONERROR);
         return 1;
     }
+    if (progress.is_cancelled()) { progress.close(); return 0; }
+    progress.update(4, 10, L"Starting neural encoder...");
+
+    auto ipc_prog = [&progress](int32_t pct, int32_t cap, const char* stage) -> bool {
+        progress.update_utf8(pct, cap, stage);
+        return !progress.is_cancelled();
+    };
 
     std::vector<uint8_t> hpcm_bytes;
-    bool ok = hpcm_ipc::client_encode_via_service(rgb.data(), w, h, 160, hpcm_bytes);
-    if (!ok) {
+    bool cancelled = false;
+    bool ok = hpcm_ipc::client_encode_via_service(rgb.data(), w, h, 160, hpcm_bytes, nullptr, nullptr, ipc_prog, &cancelled);
+    if (!ok && !cancelled && !progress.is_cancelled()) {
         start_service_bg();
+        progress.update(4, 10, L"Loading neural codec...");
         std::string mp = find_model_for_hash(0);
         if (mp.empty()) {
             progress.close();
@@ -314,6 +343,7 @@ int encode_file_with_progress(const std::wstring& in_wpath) {
             MessageBoxW(nullptr, hpcm::utf8_to_wide(hpcm_last_error()).c_str(), L"HPCM", MB_ICONERROR);
             return 1;
         }
+        hpcm_set_progress_callback(ctx, &hpcm::ScopedWindowsProgress::capi_callback, &progress);
         uint8_t* buf = nullptr;
         size_t sz = 0;
         int32_t rc = hpcm_encode_rgb(ctx, rgb.data(), w, h, w * 3, 160, &buf, &sz, nullptr);
@@ -321,18 +351,25 @@ int encode_file_with_progress(const std::wstring& in_wpath) {
             hpcm_bytes.assign(buf, buf + sz);
             hpcm_free(buf);
             ok = true;
+        } else if (rc == -99) {
+            cancelled = true;
         } else {
             err = hpcm_last_error();
         }
         hpcm_destroy(ctx);
     }
 
+    if (cancelled || progress.is_cancelled()) {
+        progress.close();
+        return 0;
+    }
     if (!ok || hpcm_bytes.empty()) {
         progress.close();
         MessageBoxW(nullptr, hpcm::utf8_to_wide(err.empty() ? "Compression failed." : err).c_str(), L"HPCM", MB_ICONERROR);
         return 1;
     }
 
+    progress.update(97, 99, L"Writing .hpcm file...");
     HANDLE hf = CreateFileW(out_p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf == INVALID_HANDLE_VALUE) {
         progress.close();
@@ -349,7 +386,7 @@ int encode_file_with_progress(const std::wstring& in_wpath) {
     }
 
     SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, out_p.c_str(), nullptr);
-    progress.close();
+    progress.finish();
     return 0;
 }
 
@@ -365,10 +402,11 @@ int decode_file_with_progress(const std::wstring& in_wpath) {
     out_p.replace_extension(L".png");
 
     hpcm::ScopedWindowsProgress progress(
-        L"HPCM — Decoding",
-        L"Decoding " + in_p.filename().wstring() + L" \u2192 " + out_p.filename().wstring(),
-        L"Running neural image decoder...",
-        0);
+        L"HPCM - Decoding",
+        L"Decoding " + in_p.filename().wstring() + L" -> " + out_p.filename().wstring(),
+        L"Reading compressed image...",
+        0,
+        true);
 
     std::vector<uint8_t> blob;
     HANDLE hf = CreateFileW(in_p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -388,12 +426,21 @@ int decode_file_with_progress(const std::wstring& in_wpath) {
         MessageBoxW(nullptr, L"Invalid or unreadable .hpcm file.", L"HPCM", MB_ICONERROR);
         return 1;
     }
+    if (progress.is_cancelled()) { progress.close(); return 0; }
+    progress.update(4, 10, L"Starting neural decoder...");
+
+    auto ipc_prog = [&progress](int32_t pct, int32_t cap, const char* stage) -> bool {
+        progress.update_utf8(pct, cap, stage);
+        return !progress.is_cancelled();
+    };
 
     std::vector<uint8_t> bgra;
     uint32_t w = 0, h = 0;
-    bool ok = hpcm_ipc::client_decode_via_service(blob.data(), blob.size(), true, bgra, w, h);
-    if (!ok) {
+    bool cancelled = false;
+    bool ok = hpcm_ipc::client_decode_via_service(blob.data(), blob.size(), true, bgra, w, h, nullptr, nullptr, ipc_prog, &cancelled);
+    if (!ok && !cancelled && !progress.is_cancelled()) {
         start_service_bg();
+        progress.update(4, 10, L"Loading neural codec...");
         HpcmFileInfo info = {};
         if (hpcm_probe_memory(blob.data(), blob.size(), &info) != 0) {
             progress.close();
@@ -408,14 +455,22 @@ int decode_file_with_progress(const std::wstring& in_wpath) {
         }
         HpcmContext* ctx = hpcm_create(mp.c_str(), HPCM_DEVICE_AUTO, 0);
         if (ctx) {
+            hpcm_set_progress_callback(ctx, &hpcm::ScopedWindowsProgress::capi_callback, &progress);
             uint8_t* pix = nullptr;
-            if (hpcm_decode_memory(ctx, blob.data(), blob.size(), 1, &pix, &w, &h, nullptr) == 0 && pix) {
+            int32_t rc = hpcm_decode_memory(ctx, blob.data(), blob.size(), 1, &pix, &w, &h, nullptr);
+            if (rc == 0 && pix) {
                 bgra.assign(pix, pix + (size_t)w * h * 4);
                 hpcm_free(pix);
                 ok = true;
+            } else if (rc == -99) {
+                cancelled = true;
             }
             hpcm_destroy(ctx);
         }
+    }
+    if (cancelled || progress.is_cancelled()) {
+        progress.close();
+        return 0;
     }
     if (!ok) {
         progress.close();
@@ -423,6 +478,7 @@ int decode_file_with_progress(const std::wstring& in_wpath) {
         return 1;
     }
 
+    progress.update(94, 99, L"Saving PNG image...");
     std::string werr;
     if (!hpcm::wic_save_png_rgba(hpcm::wide_to_utf8(out_p.wstring()), bgra.data(), w, h, true, werr)) {
         progress.close();
@@ -431,7 +487,20 @@ int decode_file_with_progress(const std::wstring& in_wpath) {
     }
 
     SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, out_p.c_str(), nullptr);
-    progress.close();
+    progress.finish();
+    return 0;
+}
+
+void post_status(const std::wstring& msg) {
+    auto* s = new std::wstring(msg);
+    PostMessageW(g_hwnd, WM_APP_STATUS, 0, (LPARAM)s);
+}
+
+int32_t gui_progress_cb(int32_t pct, int32_t /*cap*/, const char* stage, void* /*ud*/) {
+    wchar_t buf[256];
+    std::wstring st = stage ? hpcm::utf8_to_wide(stage) : L"Working...";
+    swprintf_s(buf, L"%d%% - %s", pct, st.c_str());
+    post_status(buf);
     return 0;
 }
 
@@ -501,9 +570,11 @@ void run_encode(bool /*unused*/) {
             post_log(L"Ready on " + hpcm::utf8_to_wide(hpcm_device_name(g_ctx)));
         }
         HpcmStats st = {};
+        hpcm_set_progress_callback(g_ctx, &gui_progress_cb, nullptr);
         std::string in_u8 = hpcm::wide_to_utf8(in_w);
         std::string out_u8 = hpcm::wide_to_utf8(out_p.wstring());
         int rc = hpcm_encode_file(g_ctx, in_u8.c_str(), out_u8.c_str(), thumb, &st);
+        hpcm_set_progress_callback(g_ctx, nullptr, nullptr);
         if (rc != 0) {
             post_log(L"Encode failed: " + hpcm::utf8_to_wide(hpcm_last_error()));
         } else {
@@ -554,7 +625,9 @@ void run_decode(bool open_after) {
             post_log(L"Ready on " + hpcm::utf8_to_wide(hpcm_device_name(g_ctx)));
         }
         HpcmStats st = {};
+        hpcm_set_progress_callback(g_ctx, &gui_progress_cb, nullptr);
         int rc = hpcm_decode_file(g_ctx, hpcm::wide_to_utf8(in_w).c_str(), hpcm::wide_to_utf8(out_p.wstring()).c_str(), &st);
+        hpcm_set_progress_callback(g_ctx, nullptr, nullptr);
         if (rc != 0) {
             post_log(L"Decode failed: " + hpcm::utf8_to_wide(hpcm_last_error()));
         } else {
@@ -571,16 +644,22 @@ void run_decode(bool open_after) {
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
-        g_font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        g_fontBold = CreateFontW(-20, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        UINT dpi = GetDpiForWindow(hwnd);
+        if (dpi == 0) dpi = 96;
+        auto S = [&](int v) -> int { return MulDiv(v, (int)dpi, 96); };
+        if (dpi != 96) {
+            SetWindowPos(hwnd, nullptr, 0, 0, S(650), S(480), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        g_font = CreateFontW(-S(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        g_fontBold = CreateFontW(-S(20), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 
         auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int x, int y, int w, int h, int id, bool bold = false) {
-            HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style, x, y, w, h, hwnd, (HMENU)(intptr_t)id, nullptr, nullptr);
+            HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), hwnd, (HMENU)(intptr_t)id, nullptr, nullptr);
             SendMessageW(c, WM_SETFONT, (WPARAM)(bold ? g_fontBold : g_font), TRUE);
             return c;
         };
 
-        mk(L"STATIC", L"HPCM v2.5  —  Neural Image Codec (CUDA / Vulkan XMX+WMMA / D3D12 + CPU)", 0, 16, 12, 610, 28, 0, true);
+        mk(L"STATIC", L"HPCM v2.5.1 - Neural Image Codec (CUDA / Vulkan XMX+WMMA / D3D12 + CPU)", 0, 16, 12, 610, 28, 0, true);
         mk(L"STATIC", L"Input image or .hpcm (drag & drop supported):", 0, 16, 50, 360, 20, 0);
         g_edIn = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 16, 72, 500, 26, ID_EDIT_INPUT);
         mk(L"BUTTON", L"Browse...", BS_PUSHBUTTON, 526, 71, 90, 28, ID_BTN_BROWSE_IN);
@@ -608,7 +687,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_status = mk(L"STATIC", L"Ready. Rename image.png <-> image.hpcm or double-click to open in Windows Photos.", 0, 16, 410, 600, 22, ID_STATUS);
 
         DragAcceptFiles(hwnd, TRUE);
-        append_log(L"HPCM v2.5.0 ready. Drop any PNG/JPG/WebP or .hpcm file, or rename files directly in Explorer.");
+        append_log(L"HPCM v2.5.1 ready. Drop any PNG/JPG/WebP or .hpcm file, or rename files directly in Explorer.");
         return 0;
     }
     case WM_DROPFILES: {
@@ -675,6 +754,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         delete s;
         return 0;
     }
+    case WM_APP_STATUS: {
+        auto* s = reinterpret_cast<std::wstring*>(lp);
+        SetWindowTextW(g_status, s->c_str());
+        delete s;
+        return 0;
+    }
     case WM_APP_DONE: {
         g_busy = false;
         SetWindowTextW(g_status, L"Ready.");
@@ -693,6 +778,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
+    // Enable crisp Per-Monitor V2 DPI scaling & ComCtl32 v6 BEFORE any progress dialog or window is created!
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    INITCOMMONCONTROLSEX ic = {sizeof(ic), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS};
+    InitCommonControlsEx(&ic);
+
     // Handle silent Windows Photos double-click launcher BEFORE creating any UI window (zero flash!)
     // Triggers on BOTH `--open-photos <file.hpcm>` (classic ProgId) AND bare `<file.hpcm>` (MSIX FileTypeAssociation).
     // Pass `--gui <file>` to explicitly open the HPCM GUI window.
@@ -731,21 +821,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         LocalFree(argv);
     }
 
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    INITCOMMONCONTROLSEX ic = {sizeof(ic), ICC_STANDARD_CLASSES};
-    InitCommonControlsEx(&ic);
-
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
+    wc.hIcon = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    wc.hIconSm = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     wc.lpszClassName = L"HPCMGuiWindow";
     RegisterClassExW(&wc);
 
     g_hwnd = CreateWindowExW(
-        0, L"HPCMGuiWindow", L"HPCM v2.5 — Neural Image Codec",
+        0, L"HPCMGuiWindow", L"HPCM v2.5.1 - Neural Image Codec",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 650, 480, nullptr, nullptr, hInst, nullptr);
 

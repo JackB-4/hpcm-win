@@ -29,27 +29,34 @@ foreach ($f in @("hpcm_core.dll", "hpcm_wic.dll", "hpcm.exe", "hpcm_gui.exe", "h
     Copy-Item $src (Join-Path $stage $f) -Force
 }
 
-# Generate clean minimal PNG logo assets using built-in .NET System.Drawing
-Add-Type -AssemblyName System.Drawing
-function New-HpcmLogo([string]$Path, [int]$Size) {
-    $bmp = New-Object System.Drawing.Bitmap($Size, $Size)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $rect = New-Object System.Drawing.Rectangle(0, 0, $Size, $Size)
-    $br = New-Object System.Drawing.Drawing2D.LinearGradientBrush($rect, [System.Drawing.Color]::FromArgb(255, 24, 34, 62), [System.Drawing.Color]::FromArgb(255, 16, 132, 215), 45)
-    $g.FillRectangle($br, $rect)
-    $font = New-Object System.Drawing.Font("Segoe UI", [float]($Size * 0.24), [System.Drawing.FontStyle]::Bold)
-    $sf = New-Object System.Drawing.StringFormat
-    $sf.Alignment = [System.Drawing.StringAlignment]::Center
-    $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
-    $g.DrawString("HPCM", $font, [System.Drawing.Brushes]::White, [System.Drawing.RectangleF]$rect, $sf)
-    $g.Dispose(); $br.Dispose(); $font.Dispose()
-    $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
-    $bmp.Dispose()
+# Copy crisp Fluent photo icon PNG assets if pre-generated; fallback to System.Drawing otherwise
+$srcAssets = Join-Path $scriptDir "Assets"
+if ((Test-Path (Join-Path $srcAssets "StoreLogo.png")) -and
+    (Test-Path (Join-Path $srcAssets "AppList.png")) -and
+    (Test-Path (Join-Path $srcAssets "MedTile.png"))) {
+    Copy-Item (Join-Path $srcAssets "*.png") (Join-Path $stage "Assets") -Force
+} else {
+    Add-Type -AssemblyName System.Drawing
+    function New-HpcmLogo([string]$Path, [int]$Size) {
+        $bmp = New-Object System.Drawing.Bitmap($Size, $Size)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $rect = New-Object System.Drawing.Rectangle(0, 0, $Size, $Size)
+        $br = New-Object System.Drawing.Drawing2D.LinearGradientBrush($rect, [System.Drawing.Color]::FromArgb(255, 24, 34, 62), [System.Drawing.Color]::FromArgb(255, 16, 132, 215), 45)
+        $g.FillRectangle($br, $rect)
+        $font = New-Object System.Drawing.Font("Segoe UI", [float]($Size * 0.24), [System.Drawing.FontStyle]::Bold)
+        $sf = New-Object System.Drawing.StringFormat
+        $sf.Alignment = [System.Drawing.StringAlignment]::Center
+        $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
+        $g.DrawString("HPCM", $font, [System.Drawing.Brushes]::White, [System.Drawing.RectangleF]$rect, $sf)
+        $g.Dispose(); $br.Dispose(); $font.Dispose()
+        $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+        $bmp.Dispose()
+    }
+    New-HpcmLogo (Join-Path $stage "Assets\StoreLogo.png") 50
+    New-HpcmLogo (Join-Path $stage "Assets\AppList.png") 44
+    New-HpcmLogo (Join-Path $stage "Assets\MedTile.png") 150
 }
-New-HpcmLogo (Join-Path $stage "Assets\StoreLogo.png") 50
-New-HpcmLogo (Join-Path $stage "Assets\AppList.png") 44
-New-HpcmLogo (Join-Path $stage "Assets\MedTile.png") 150
 
 if (Test-Path $OutMsix) { Remove-Item -Force $OutMsix }
 & $makeappx pack /d $stage /p $OutMsix /o

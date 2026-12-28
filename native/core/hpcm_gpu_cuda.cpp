@@ -835,6 +835,7 @@ public:
         ensure_buf(q_mn_,   (size_t)65536u * 4u);
 
         // 1. g_a & h_a on GPU (raw uint8 RGB upload -> zero CPU padding!)
+        if (!report_progress(5, 36, "Analyzing image...")) { err = "Cancelled by user"; return false; }
         gpu_g_a(rgb, w, h, stride, Hp, Wp);
         if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("g_a"); }
 
@@ -843,6 +844,7 @@ public:
         float* z_ptr = static_cast<float*>(pin_z_.ptr);
         gpu_h_a(Hy, Wy, z_ptr);
         prof.mark("h_a+rb");
+        if (!report_progress(38, 46, "Encoding hyperprior...")) { err = "Cancelled by user"; return false; }
 
         // 2. rANS encode z (tiny, ~0.3 ms; persistent zero-alloc encoder!)
         enc_z_.clear();
@@ -963,10 +965,19 @@ public:
         }
 
         // Now CPU encodes each pass as soon as its async DMA event completes (overlapped with GPU!)
+        if (!report_progress(46, 54, "Encoding context (1 of 6)...")) {
+            cu_.cuStreamSynchronize(stream_main_); cu_.cuStreamSynchronize(stream_xfer_);
+            err = "Cancelled by user"; return false;
+        }
         enc_y_.clear();
         enc_y_.reserve(total_syms);
         const int16_t* h_yq   = static_cast<const int16_t*>(pin_yq_.ptr);
         const uint8_t* h_sidx = static_cast<const uint8_t*>(pin_sidx_.ptr);
+        static constexpr const char* kCuEncSteps[6] = {
+            "Encoding context (2 of 6)...", "Encoding context (3 of 6)...",
+            "Encoding context (4 of 6)...", "Encoding context (5 of 6)...",
+            "Encoding context (6 of 6)...", "Finalizing bitstream..."
+        };
         for (int p_i = 0; p_i < 11; ++p_i) {
             cu_.cuEventSynchronize(ev_enc_[p_i]);
             const int16_t* yq_p = h_yq + step_off[p_i];
@@ -974,6 +985,15 @@ public:
             size_t cnt = step_cnt[p_i];
             for (size_t i = 0; i < cnt; ++i) {
                 enc_y_.encode_symbol((int32_t)yq_p[i], (int32_t)si_p[i], m_.cdf_y);
+            }
+            if (p_i >= 5) {
+                int s = p_i - 5;
+                int32_t pct = 56 + s * 8;
+                int32_t cap = (s < 5) ? (pct + 7) : 99;
+                if (!report_progress(pct, cap, kCuEncSteps[s])) {
+                    cu_.cuStreamSynchronize(stream_main_); cu_.cuStreamSynchronize(stream_xfer_);
+                    err = "Cancelled by user"; return false;
+                }
             }
         }
         prof.mark("y_rans_overlap");
@@ -1009,6 +1029,7 @@ public:
         ensure_buf(q_mn_,   (size_t)65536u * 4u);
 
         // 1. rANS decode z -> pinned host buffer
+        if (!report_progress(5, 13, "Decoding hyperprior...")) { err = "Cancelled by user"; return false; }
         size_t z_elems = (size_t)Hz * Wz * 256u;
         ensure_pinned(pin_z_, z_elems * sizeof(float));
         float* z_ptr = static_cast<float*>(pin_z_.ptr);
@@ -1116,6 +1137,15 @@ public:
         if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s1+s2+trans"); }
 
         // --- Scale 3 (6 steps, overlapping cross_attn_s3 with CPU rANS decode!) ---
+        if (!report_progress(14, 21, "Decoding context (1 of 6)...")) {
+            cu_.cuStreamSynchronize(stream_main_); cu_.cuStreamSynchronize(stream_xfer_);
+            err = "Cancelled by user"; return false;
+        }
+        static constexpr const char* kCuDecSteps[6] = {
+            "Decoding context (2 of 6)...", "Decoding context (3 of 6)...",
+            "Decoding context (4 of 6)...", "Decoding context (5 of 6)...",
+            "Decoding context (6 of 6)...", "Reconstructing image..."
+        };
         for (uint32_t step = 0; step < 6u; ++step) {
             launch_adaptor(ctx_next_g_, yhat_g_, Hy * Wy, adp_s3_[step], buf_a_);
             launch_spatial_prior(buf_a_, Hy, Wy, sp3_b1_, sp3_b2_, sp3_out_, adapt_[step + 4], ctx_out_g_);
@@ -1129,11 +1159,18 @@ public:
             }
             finish_rans_and_scatter(cnt, ctx_out_g_.ptr, yhat_g_.ptr, Hy, Wy, 2u, step);
             if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s3_attn+rans_ovl"); }
+            int32_t pct = (step < 5u) ? (22 + (int32_t)step * 8) : 64;
+            int32_t cap = (step < 5u) ? (pct + 7) : 92;
+            if (!report_progress(pct, cap, kCuDecSteps[step])) {
+                cu_.cuStreamSynchronize(stream_main_); cu_.cuStreamSynchronize(stream_xfer_);
+                err = "Cancelled by user"; return false;
+            }
         }
 
         // 3. g_s + fused deconv4x4_up + crop + RGBA8/BGRA8 pack on GPU!
         out_rgba.resize((size_t)orig_w * orig_h * 4u);
         gpu_g_s_to_u8(yhat_g_, Hy, Wy, orig_w, orig_h, output_bgra, out_rgba.data());
+        report_progress(94, 99, "Saving decoded image...");
         prof.mark("g_s+u8_rb");
         prof.dump();
         return true;

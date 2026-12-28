@@ -847,19 +847,23 @@ public:
         int32_t h1 = Hp / 2, w1 = Wp / 2, h2 = h1 / 2, w2 = w1 / 2, h3 = h2 / 2, w3 = w2 / 2;
         int32_t Hy = h3 / 2, Wy = w3 / 2, H2 = Hy / 2, W2 = Wy / 2, H4 = Hy / 4, W4 = Wy / 4;
 
+        if (!report_progress(5, 16, "Analyzing image (stage 1/3)...")) { err = "Cancelled by user"; return false; }
         buf_a_.resize((size_t)h1 * w1 * 96);
         run_conv4x4_down_u8(rgb, w, h, stride, (int32_t)Hp, (int32_t)Wp, buf_a_.data());
         run_pconv_rb(buf_a_.data(), h1, w1, m_.ga_rb0); run_pconv_rb(buf_a_.data(), h1, w1, m_.ga_rb1);
         buf_b_.resize((size_t)h2 * w2 * 192);
         run_conv2x2_down(buf_a_.data(), h1, w1, 96, m_.ga_d1, buf_b_.data());
+        if (!report_progress(16, 24, "Analyzing image (stage 2/3)...")) { err = "Cancelled by user"; return false; }
         run_pconv_rb(buf_b_.data(), h2, w2, m_.ga_rb2); run_pconv_rb(buf_b_.data(), h2, w2, m_.ga_rb3);
         buf_a_.resize((size_t)h3 * w3 * 384);
         run_conv2x2_down(buf_b_.data(), h2, w2, 192, m_.ga_d2, buf_a_.data());
+        if (!report_progress(25, 36, "Analyzing image (stage 3/3)...")) { err = "Cancelled by user"; return false; }
         for (const auto& rb : m_.ga_rbm) run_pconv_rb(buf_a_.data(), h3, w3, rb);
         y_buf_.resize((size_t)Hy * Wy * 320);
         run_conv2x2_down(buf_a_.data(), h3, w3, 384, m_.ga_d3, y_buf_.data());
 
         // h_a
+        if (!report_progress(38, 46, "Encoding hyperprior...")) { err = "Cancelled by user"; return false; }
         buf_a_.assign(y_buf_.begin(), y_buf_.end());
         run_pconv_rb(buf_a_.data(), Hy, Wy, m_.ha_rb0);
         buf_b_.resize((size_t)H2 * W2 * 256);
@@ -942,6 +946,12 @@ public:
         }
         trans_s2_to_s3(ctx_next_.data(), yhat_s2_.data(), common_buf_.data(), Hy, Wy, ctx_out_.data(), yhat_s3_.data());
         run_qlinear(ctx_out_.data(), Hy * Wy, m_.ctx1, ctx_next_.data());
+        if (!report_progress(48, 55, "Encoding context (1 of 6)...")) { err = "Cancelled by user"; return false; }
+        static constexpr const char* kSseEncSteps[6] = {
+            "Encoding context (2 of 6)...", "Encoding context (3 of 6)...",
+            "Encoding context (4 of 6)...", "Encoding context (5 of 6)...",
+            "Encoding context (6 of 6)...", "Finalizing bitstream..."
+        };
         for (int step = 0; step < 6; ++step) {
             run_adaptor_960(ctx_next_.data(), yhat_s3_.data(), Hy * Wy, m_.adp_s3[step], adp_960_.data());
             run_spatial_prior(adp_960_.data(), Hy, Wy, m_.sp3_b1, m_.sp3_b2, m_.sp3_out, m_.adaptive_params + (step + 4) * 960, ctx_out_.data());
@@ -956,6 +966,9 @@ public:
                     enc_y_.encode_symbol(yq, m_.scale_lookup.lookup(sc[ch]), m_.cdf_y);
                 }
             }
+            int32_t pct = 56 + step * 8;
+            int32_t cap = (step < 5) ? (pct + 7) : 99;
+            if (!report_progress(pct, cap, kSseEncSteps[step])) { err = "Cancelled by user"; return false; }
         }
         out.y_stream = enc_y_.flush(m_.cdf_y);
         return true;
@@ -967,6 +980,7 @@ public:
         int32_t Hz = (int32_t)shape_h, Wz = (int32_t)shape_w;
         int32_t Hy = Hz * 4, Wy = Wz * 4, H2 = Hy / 2, W2 = Wy / 2, H4 = Hz, W4 = Wz;
 
+        if (!report_progress(5, 13, "Decoding hyperprior...")) { err = "Cancelled by user"; return false; }
         dec_z_.set_stream(z_data, z_len);
         z_buf_.resize((size_t)Hz * Wz * 256);
         for (int32_t m = 0; m < Hz * Wz; ++m) for (int32_t c = 0; c < 256; ++c)
@@ -1019,6 +1033,12 @@ public:
         }
         trans_s2_to_s3(ctx_next_.data(), yhat_s2_.data(), common_buf_.data(), Hy, Wy, ctx_out_.data(), yhat_s3_.data());
         run_qlinear(ctx_out_.data(), Hy * Wy, m_.ctx1, ctx_next_.data());
+        if (!report_progress(14, 21, "Decoding context (1 of 6)...")) { err = "Cancelled by user"; return false; }
+        static constexpr const char* kSseDecSteps[6] = {
+            "Decoding context (2 of 6)...", "Decoding context (3 of 6)...",
+            "Decoding context (4 of 6)...", "Decoding context (5 of 6)...",
+            "Decoding context (6 of 6)...", "Reconstructing image (stage 1/3)..."
+        };
         for (int step = 0; step < 6; ++step) {
             run_adaptor_960(ctx_next_.data(), yhat_s3_.data(), Hy * Wy, m_.adp_s3[step], adp_960_.data());
             run_spatial_prior(adp_960_.data(), Hy, Wy, m_.sp3_b1, m_.sp3_b2, m_.sp3_out, m_.adaptive_params + (step + 4) * 960, ctx_out_.data());
@@ -1031,20 +1051,26 @@ public:
                 for (int32_t ch = 0; ch < 40; ++ch)
                     yhp[ch] = (float)dec_y_.decode_symbol(m_.scale_lookup.lookup(sc[ch]), m_.cdf_y) + mn[ch];
             }
+            int32_t pct = (step < 5) ? (22 + step * 8) : 64;
+            int32_t cap = (step < 5) ? (pct + 7) : 75;
+            if (!report_progress(pct, cap, kSseDecSteps[step])) { err = "Cancelled by user"; return false; }
         }
 
         int32_t h3 = Hy * 2, w3 = Wy * 2, h2 = h3 * 2, w2 = w3 * 2, h1 = h2 * 2, w1 = w2 * 2;
         buf_a_.resize((size_t)h3 * w3 * 384);
         run_deconv2x2_up(yhat_s3_.data(), Hy, Wy, 384, m_.gs_u0, buf_a_.data());
         for (const auto& rb : m_.gs_rbm) run_pconv_rb(buf_a_.data(), h3, w3, rb);
+        if (!report_progress(76, 84, "Reconstructing image (stage 2/3)...")) { err = "Cancelled by user"; return false; }
         buf_b_.resize((size_t)h2 * w2 * 192);
         run_deconv2x2_up(buf_a_.data(), h3, w3, 192, m_.gs_u1, buf_b_.data());
         run_pconv_rb(buf_b_.data(), h2, w2, m_.gs_rb0); run_pconv_rb(buf_b_.data(), h2, w2, m_.gs_rb1);
+        if (!report_progress(85, 92, "Reconstructing image (stage 3/3)...")) { err = "Cancelled by user"; return false; }
         buf_a_.resize((size_t)h1 * w1 * 96);
         run_deconv2x2_up(buf_b_.data(), h2, w2, 96, m_.gs_u2, buf_a_.data());
         run_pconv_rb(buf_a_.data(), h1, w1, m_.gs_rb2); run_pconv_rb(buf_a_.data(), h1, w1, m_.gs_rb3);
         out_rgba.resize((size_t)orig_w * orig_h * 4u);
         run_deconv4x4_up_u8(buf_a_.data(), h1, w1, orig_w, orig_h, output_bgra, out_rgba.data());
+        report_progress(94, 99, "Saving decoded image...");
         return true;
     }
 

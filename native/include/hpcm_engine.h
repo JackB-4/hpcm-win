@@ -2,6 +2,7 @@
 #include "hpcm_format.h"
 #include "hpcm_rans.h"
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 #include <memory>
@@ -138,9 +139,12 @@ struct EncodedStreams {
 
 class HpcmBackend {
 public:
+    using ProgressCb = std::function<bool(int32_t pct, int32_t cap_pct, const char* stage)>; // false = cancelled
+
     virtual ~HpcmBackend() = default;
     virtual bool is_gpu() const = 0;
     virtual std::string device_name() const = 0;
+    void set_progress_cb(ProgressCb cb) { progress_cb_ = std::move(cb); }
     virtual bool encode(const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t stride,
                         EncodedStreams& out, std::string& err) = 0;
     virtual bool decode(const uint8_t* z_data, size_t z_len,
@@ -149,6 +153,14 @@ public:
                         uint32_t shape_w, uint32_t shape_h,
                         bool output_bgra,
                         std::vector<uint8_t>& out_rgba, std::string& err) = 0;
+
+protected:
+    bool report_progress(int32_t pct, int32_t cap_pct, const char* stage) const {
+        return progress_cb_ ? progress_cb_(pct, cap_pct, stage) : true;
+    }
+
+private:
+    ProgressCb progress_cb_;
 };
 
 std::unique_ptr<HpcmBackend> create_cpu_backend(const HpcmModel& model, int32_t num_threads);

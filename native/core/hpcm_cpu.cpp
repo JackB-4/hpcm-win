@@ -1150,12 +1150,14 @@ public:
         int32_t h2 = h1 / 2, w2 = w1 / 2;
         buf_b_.resize((size_t)h2 * w2 * 192);
         run_conv2x2_down(buf_a_.data(), h1, w1, 96, m_.ga_d1, buf_b_.data());
+        report_progress(16, 24, "Analyzing image (stage 2/3)...");
         run_pconv_rb(buf_b_.data(), h2, w2, m_.ga_rb2);
         run_pconv_rb(buf_b_.data(), h2, w2, m_.ga_rb3);
 
         int32_t h3 = h2 / 2, w3 = w2 / 2;
         buf_a_.resize((size_t)h3 * w3 * 384);
         run_conv2x2_down(buf_b_.data(), h2, w2, 192, m_.ga_d2, buf_a_.data());
+        report_progress(25, 36, "Analyzing image (stage 3/3)...");
         for (const auto& rb : m_.ga_rbm) run_pconv_rb(buf_a_.data(), h3, w3, rb);
 
         int32_t h4 = h3 / 2, w4 = w3 / 2;
@@ -1169,12 +1171,14 @@ public:
         buf_a_.resize((size_t)h3 * w3 * 384);
         run_deconv2x2_up(y_hat, Hy, Wy, 384, m_.gs_u0, buf_a_.data());
         for (const auto& rb : m_.gs_rbm) run_pconv_rb(buf_a_.data(), h3, w3, rb);
+        report_progress(76, 84, "Reconstructing image (stage 2/3)...");
 
         int32_t h2 = h3 * 2, w2 = w3 * 2;
         buf_b_.resize((size_t)h2 * w2 * 192);
         run_deconv2x2_up(buf_a_.data(), h3, w3, 192, m_.gs_u1, buf_b_.data());
         run_pconv_rb(buf_b_.data(), h2, w2, m_.gs_rb0);
         run_pconv_rb(buf_b_.data(), h2, w2, m_.gs_rb1);
+        report_progress(85, 92, "Reconstructing image (stage 3/3)...");
 
         int32_t h1 = h2 * 2, w1 = w2 * 2;
         buf_a_.resize((size_t)h1 * w1 * 96);
@@ -1221,8 +1225,10 @@ public:
         uint32_t Wp = (w + p - 1) / p * p;
 
         // 1. Fused uint8 RGB -> g_a & h_a
+        if (!report_progress(5, 15, "Analyzing image (stage 1/3)...")) { err = "Cancelled by user"; return false; }
         run_g_a_u8(rgb, w, h, stride, (int32_t)Hp, (int32_t)Wp, y_buf_);
         prof.mark("g_a");
+        if (!report_progress(38, 46, "Encoding hyperprior...")) { err = "Cancelled by user"; return false; }
 
         int32_t Hy = (int32_t)(Hp / 16), Wy = (int32_t)(Wp / 16);
         int32_t H2 = Hy / 2, W2 = Wy / 2;
@@ -1329,6 +1335,12 @@ public:
         prof.mark("s1+s2+trans");
 
         // --- Scale 3 (6 steps) ---
+        if (!report_progress(48, 55, "Encoding context (1 of 6)...")) { err = "Cancelled by user"; return false; }
+        static constexpr const char* kCpuEncSteps[6] = {
+            "Encoding context (2 of 6)...", "Encoding context (3 of 6)...",
+            "Encoding context (4 of 6)...", "Encoding context (5 of 6)...",
+            "Encoding context (6 of 6)...", "Finalizing bitstream..."
+        };
         for (int step = 0; step < 6; ++step) {
             run_adaptor_960(ctx_next_.data(), yhat_s3_.data(), Hy * Wy, m_.adp_s3[step], adp_960_.data());
             run_spatial_prior(adp_960_.data(), Hy, Wy, m_.sp3_b1, m_.sp3_b2, m_.sp3_out, m_.adaptive_params + (step + 4) * 960, ctx_out_.data());
@@ -1355,6 +1367,9 @@ public:
                 }
             }
             prof.mark("s3_rans");
+            int32_t pct = 56 + step * 8;
+            int32_t cap = (step < 5) ? (pct + 7) : 99;
+            if (!report_progress(pct, cap, kCpuEncSteps[step])) { err = "Cancelled by user"; return false; }
         }
 
         out.y_stream = enc_y_.flush(m_.cdf_y);
@@ -1377,6 +1392,7 @@ public:
         int32_t H4 = Hz,     W4 = Wz;
 
         // 1. rANS decode z -> z_buf_
+        if (!report_progress(5, 13, "Decoding hyperprior...")) { err = "Cancelled by user"; return false; }
         dec_z_.set_stream(z_data, z_len);
         z_buf_.resize((size_t)Hz * Wz * 256);
         for (int32_t m = 0; m < Hz * Wz; ++m) {
@@ -1460,6 +1476,12 @@ public:
         prof.mark("s1+s2+trans");
 
         // --- Scale 3 (6 steps) ---
+        if (!report_progress(14, 21, "Decoding context (1 of 6)...")) { err = "Cancelled by user"; return false; }
+        static constexpr const char* kCpuDecSteps[6] = {
+            "Decoding context (2 of 6)...", "Decoding context (3 of 6)...",
+            "Decoding context (4 of 6)...", "Decoding context (5 of 6)...",
+            "Decoding context (6 of 6)...", "Reconstructing image (stage 1/3)..."
+        };
         for (int step = 0; step < 6; ++step) {
             run_adaptor_960(ctx_next_.data(), yhat_s3_.data(), Hy * Wy, m_.adp_s3[step], adp_960_.data());
             run_spatial_prior(adp_960_.data(), Hy, Wy, m_.sp3_b1, m_.sp3_b2, m_.sp3_out, m_.adaptive_params + (step + 4) * 960, ctx_out_.data());
@@ -1484,11 +1506,15 @@ public:
                 }
             }
             prof.mark("s3_rans");
+            int32_t pct = (step < 5) ? (22 + step * 8) : 64;
+            int32_t cap = (step < 5) ? (pct + 7) : 75;
+            if (!report_progress(pct, cap, kCpuDecSteps[step])) { err = "Cancelled by user"; return false; }
         }
 
         // 3. Fused g_s + deconv4x4_up + crop -> direct RGBA8/BGRA8!
         out_rgba.resize((size_t)orig_w * orig_h * 4u);
         run_g_s_u8(yhat_s3_.data(), Hy, Wy, orig_w, orig_h, output_bgra, out_rgba.data());
+        report_progress(94, 99, "Saving decoded image...");
         prof.mark("g_s+crop");
         prof.dump();
         return true;

@@ -161,6 +161,17 @@ HPCM_API void hpcm_destroy(HpcmContext* ctx) {
     delete ctx;
 }
 
+HPCM_API void hpcm_set_progress_callback(HpcmContext* ctx, HpcmProgressFn fn, void* user_data) {
+    if (!ctx || !ctx->backend) return;
+    if (fn) {
+        ctx->backend->set_progress_cb([fn, user_data](int32_t pct, int32_t cap, const char* stage) -> bool {
+            return fn(pct, cap, stage, user_data) == 0;
+        });
+    } else {
+        ctx->backend->set_progress_cb(nullptr);
+    }
+}
+
 HPCM_API int32_t hpcm_is_gpu(const HpcmContext* ctx) {
     return (ctx && ctx->backend && ctx->backend->is_gpu()) ? 1 : 0;
 }
@@ -272,7 +283,7 @@ HPCM_API int32_t hpcm_encode_rgb(
     std::string err;
     if (!ctx->backend->encode(rgb, width, height, stride_bytes, streams, err)) {
         set_err(err);
-        return -2;
+        return (err == "Cancelled by user") ? -99 : -2;
     }
 
     std::vector<uint8_t> thumb;
@@ -365,7 +376,7 @@ HPCM_API int32_t hpcm_decode_memory(
     std::string err;
     if (!ctx->backend->decode(z_ptr, h.z_len, y_ptr, h.y_len, h.orig_w, h.orig_h, h.shape_w, h.shape_h, output_bgra != 0, rgba, err)) {
         set_err(err);
-        return -5;
+        return (err == "Cancelled by user") ? -99 : -5;
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 

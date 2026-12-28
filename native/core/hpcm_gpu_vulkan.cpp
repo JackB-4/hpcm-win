@@ -1469,12 +1469,14 @@ public:
         uint32_t H4 = Hy / 4u,  W4 = Wy / 4u;
         uint32_t Hz = H4,       Wz = W4;
 
+        if (!report_progress(5, 36, "Analyzing image...")) { err = "Cancelled by user"; return false; }
         gpu_g_a(rgb, w, h, stride, Hp, Wp);
         if (prof.on) { flush_and_wait(); prof.mark("g_a"); }
 
         std::vector<float> z_cpu;
         gpu_h_a(Hy, Wy, z_cpu);
         prof.mark("h_a+rb");
+        if (!report_progress(38, 46, "Encoding hyperprior...")) { err = "Cancelled by user"; return false; }
 
         enc_z_.clear();
         enc_z_.reserve(z_cpu.size());
@@ -1576,7 +1578,16 @@ public:
         enc_y_.reserve(total_syms);
         uint32_t prev_off = 0, prev_cnt = cur_off;
         int prev_slot = kickoff_enc_slice(prev_off, prev_cnt);
+        if (!report_progress(48, 55, "Encoding context (1 of 6)...")) {
+            wait_slot(prev_slot); destroy_retired(); up_cursor_ = 0;
+            err = "Cancelled by user"; return false;
+        }
 
+        static constexpr const char* kEncSteps[6] = {
+            "Encoding context (2 of 6)...", "Encoding context (3 of 6)...",
+            "Encoding context (4 of 6)...", "Encoding context (5 of 6)...",
+            "Encoding context (6 of 6)...", "Finalizing bitstream..."
+        };
         for (uint32_t step = 0; step < 6u; ++step) {
             uint32_t step_off = cur_off;
             dispatch_adaptor(ctx_next_g_, yhat_g_, Hy * Wy, adp_s3_[step], buf_a_);
@@ -1598,6 +1609,12 @@ public:
                 enc_y_.encode_symbol((int32_t)yq_p[i], (int32_t)si_p[i], m_.cdf_y);
             }
             prev_off = step_off; prev_cnt = step_cnt; prev_slot = cur_slot;
+            int32_t pct = 56 + (int32_t)step * 8;
+            int32_t cap = (step < 5u) ? (pct + 7) : 99;
+            if (!report_progress(pct, cap, kEncSteps[step])) {
+                wait_slot(prev_slot); destroy_retired(); up_cursor_ = 0;
+                err = "Cancelled by user"; return false;
+            }
         }
 
         wait_slot(prev_slot);
@@ -1629,6 +1646,7 @@ public:
         uint32_t H2 = Hy / 2u, W2 = Wy / 2u;
         uint32_t H4 = Hz,      W4 = Wz;
 
+        if (!report_progress(5, 13, "Decoding hyperprior...")) { err = "Cancelled by user"; return false; }
         dec_z_.set_stream(z_data, z_len);
         std::vector<float> z_hat((size_t)Hz * Wz * 256u);
         for (uint32_t m = 0; m < Hz * Wz; ++m) {
@@ -1740,6 +1758,14 @@ public:
         if (prof.on) { flush_and_wait(); prof.mark("s1+s2+trans"); }
 
         // --- Scale 3 (overlapped GPU cross_attn + CPU rANS!) ---
+        if (!report_progress(14, 21, "Decoding context (1 of 6)...")) {
+            flush_and_wait(); err = "Cancelled by user"; return false;
+        }
+        static constexpr const char* kDecSteps[6] = {
+            "Decoding context (2 of 6)...", "Decoding context (3 of 6)...",
+            "Decoding context (4 of 6)...", "Decoding context (5 of 6)...",
+            "Decoding context (6 of 6)...", "Reconstructing image..."
+        };
         for (uint32_t step = 0; step < 6u; ++step) {
             dispatch_adaptor(ctx_next_g_, yhat_g_, Hy * Wy, adp_s3_[step], buf_a_);
             dispatch_spatial_prior(buf_a_, Hy, Wy, sp3_b1_, sp3_b2_, sp3_out_, adapt_[step + 4], ctx_out_g_);
@@ -1762,10 +1788,16 @@ public:
                 finish_rans_and_scatter(ss, cnt, ctx_out_g_, yhat_g_, Hy, Wy, 2u, step);
             }
             if (prof.on) { flush_and_wait(); prof.mark("s3_attn+rans_ovl"); }
+            int32_t pct = (step < 5u) ? (22 + (int32_t)step * 8) : 64;
+            int32_t cap = (step < 5u) ? (pct + 7) : 92;
+            if (!report_progress(pct, cap, kDecSteps[step])) {
+                flush_and_wait(); err = "Cancelled by user"; return false;
+            }
         }
 
         out_rgba.resize((size_t)orig_w * orig_h * 4u);
         gpu_g_s_to_u8(yhat_g_, Hy, Wy, orig_w, orig_h, output_bgra, out_rgba.data());
+        report_progress(94, 99, "Saving decoded image...");
         prof.mark("g_s+u8_rb");
         prof.dump();
         return true;
