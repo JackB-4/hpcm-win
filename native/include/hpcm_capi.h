@@ -21,11 +21,12 @@ extern "C" {
 typedef struct HpcmContext HpcmContext;
 
 typedef enum HpcmDevice {
-    HPCM_DEVICE_AUTO  = 0, // Prefer best GPU (CUDA PTX TC on NVIDIA, D3D12 on AMD/Intel), fallback to CPU
-    HPCM_DEVICE_CPU   = 1,
-    HPCM_DEVICE_GPU   = 2, // Any GPU (CUDA PTX on NVIDIA, D3D12 on AMD/Intel)
-    HPCM_DEVICE_CUDA  = 3, // Force NVIDIA CUDA Driver PTX backend (zero-CUDA-toolkit)
-    HPCM_DEVICE_D3D12 = 4, // Force Direct3D 12 HLSL SM 6.4 backend (universal NVIDIA/AMD/Intel)
+    HPCM_DEVICE_AUTO   = 0, // Prefer best GPU (CUDA PTX -> Vulkan XMX/WMMA -> D3D12 SM6.4), fallback to CPU
+    HPCM_DEVICE_CPU    = 1,
+    HPCM_DEVICE_GPU    = 2, // Any GPU (CUDA PTX -> Vulkan XMX/WMMA -> D3D12 SM6.4)
+    HPCM_DEVICE_CUDA   = 3, // Force NVIDIA CUDA Driver PTX backend (zero-CUDA-toolkit)
+    HPCM_DEVICE_D3D12  = 4, // Force Direct3D 12 HLSL SM 6.4 backend (universal NVIDIA/AMD/Intel)
+    HPCM_DEVICE_VULKAN = 5, // Force Vulkan 1.3 Cooperative Matrix backend (Intel Arc XMX / AMD RDNA3+ WMMA / NVIDIA)
 } HpcmDevice;
 
 typedef struct HpcmStats {

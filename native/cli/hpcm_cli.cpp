@@ -29,7 +29,7 @@
 
 namespace fs = std::filesystem;
 
-static constexpr const char* HPCM_VERSION = "2.4.0";
+static constexpr const char* HPCM_VERSION = "2.5.0";
 static constexpr const char* GITHUB_OWNER = "JackB-4";
 static constexpr const char* GITHUB_REPO  = "hpcm-win";
 
@@ -300,12 +300,12 @@ int cmd_uninstall(bool keep_models, bool yes) {
 
 void print_help() {
     printf(
-        "HPCM v%s - Native GPU (CUDA PTX / D3D12 SM6.4) & Multi-ISA CPU Neural Image Codec\n\n"
+        "HPCM v%s - Native GPU (CUDA / Vulkan XMX+WMMA / D3D12) & Multi-ISA CPU Neural Image Codec\n\n"
         "Usage:\n"
-        "  hpcm encode <image> [out.hpcm] [--auto|--gpu|--cuda|--d3d12|--cpu] [--no-thumb]\n"
-        "  hpcm decode <file.hpcm> [out.png|jpg|bmp|tif] [--auto|--gpu|--cuda|--d3d12|--cpu] [--open]\n"
+        "  hpcm encode <image> [out.hpcm] [--auto|--gpu|--cuda|--vulkan|--d3d12|--cpu] [--no-thumb]\n"
+        "  hpcm decode <file.hpcm> [out.png|jpg|bmp|tif] [--auto|--gpu|--cuda|--vulkan|--d3d12|--cpu] [--open]\n"
         "  hpcm info   <file.hpcm>\n"
-        "  hpcm bench  [image] [--auto|--gpu|--cuda|--d3d12|--cpu] [--iters N]\n"
+        "  hpcm bench  [image] [--auto|--gpu|--cuda|--vulkan|--d3d12|--cpu] [--iters N]\n"
         "  hpcm watch  <on|off|status>          Toggle automatic rename-to-encode/decode watcher\n"
         "  hpcm service <start|stop|status>\n"
         "  hpcm update [--check] [--force]\n"
@@ -382,9 +382,9 @@ int main(int argc, char** argv) {
                     std::error_code ec;
                     fs::path view_dir = fs::temp_directory_path(ec) / L"hpcm_view";
                     fs::create_directories(view_dir, ec);
-                    fs::path tmp = view_dir / (p.stem().wstring() + L".png");
+                    fs::path tmp = view_dir / (p.stem().wstring() + L".bmp");
                     std::string err;
-                    hpcm::wic_save_png_rgba(hpcm::wide_to_utf8(tmp.wstring()), bgra.data(), w, h, true, err);
+                    hpcm::fast_save_bmp_bgra(hpcm::wide_to_utf8(tmp.wstring()), bgra.data(), w, h, err);
                     ShellExecuteW(nullptr, L"open", tmp.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     return 0;
                 }
@@ -522,6 +522,7 @@ int main(int argc, char** argv) {
         if (a == "--cpu") dev = HPCM_DEVICE_CPU;
         else if (a == "--gpu") dev = HPCM_DEVICE_GPU;
         else if (a == "--cuda") dev = HPCM_DEVICE_CUDA;
+        else if (a == "--vulkan") dev = HPCM_DEVICE_VULKAN;
         else if (a == "--d3d12") dev = HPCM_DEVICE_D3D12;
         else if (a == "--auto") dev = HPCM_DEVICE_AUTO;
         else if (a == "--no-thumb") thumb_dim = 0;

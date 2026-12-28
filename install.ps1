@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    HPCM v2.4 One-Line Installer & Over-The-Air (OTA) Updater for Windows 10/11.
+    HPCM v2.5 One-Line Installer & Over-The-Air (OTA) Updater for Windows 10/11.
 .DESCRIPTION
     Run once to install; run again anytime to update in-place over the air.
     One-liner:
@@ -54,7 +54,7 @@ public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPt
 }
 
 Write-Host ""
-Write-Host "  HPCM v2.4 - Native GPU (CUDA PTX / D3D12 SM6.4) & Multi-ISA CPU Neural Image Codec" -ForegroundColor White
+Write-Host "  HPCM v2.5 - Native GPU (CUDA / Vulkan XMX+WMMA / D3D12) & Multi-ISA CPU Neural Image Codec" -ForegroundColor White
 Write-Host "  Install / Over-The-Air Updater" -ForegroundColor DarkGray
 Write-Host ""
 
@@ -75,7 +75,7 @@ $localZip = ""
 
 if ($LocalBuildDir) {
     $LocalBuildDir = (Resolve-Path $LocalBuildDir).Path
-    $targetTag = "v2.4.0-local"
+    $targetTag = "v2.5.0-local"
     $localZip = Join-Path $LocalBuildDir "hpcm-win-x64.zip"
     if (-not (Test-Path $localZip)) { throw "Local release zip not found: $localZip" }
     Write-Step "Installing from local build: $LocalBuildDir"

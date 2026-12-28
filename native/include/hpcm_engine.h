@@ -153,6 +153,7 @@ public:
 
 std::unique_ptr<HpcmBackend> create_cpu_backend(const HpcmModel& model, int32_t num_threads);
 std::unique_ptr<HpcmBackend> create_gpu_cuda_backend(const HpcmModel& model, std::string& err);
+std::unique_ptr<HpcmBackend> create_gpu_vulkan_backend(const HpcmModel& model, std::string& err);
 std::unique_ptr<HpcmBackend> create_gpu_d3d12_backend(const HpcmModel& model, std::string& err);
 
 } // namespace hpcm

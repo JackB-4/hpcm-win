@@ -1,0 +1,960 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// ============================================================================
+// 1. Wave-Agnostic Single-Pass Per-Pixel Quantization (FP32 & FP16)
+// ============================================================================
+#if defined(K_QUANT_ACT_64)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BIn    { uvec2 d[]; } bIn;
+layout(std430, set = 0, binding = 1) writeonly buffer BOutI8 { uint  d[]; } bOutI8;
+layout(std430, set = 0, binding = 2) writeonly buffer BOutSc { float d[]; } bOutSc;
+layout(std430, set = 0, binding = 3) writeonly buffer BOutMn { float d[]; } bOutMn;
+layout(push_constant) uniform PC { uint M, K_in, K_pad4, isFp16; } pc;
+shared float gs_qmin[32];
+shared float gs_qmax[32];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.M) return;
+    uint t = gl_LocalInvocationID.x;
+    uint K4 = pc.K_in >> 2;
+    uint row4 = m * K4;
+
+    vec4 r0 = vec4(0.0f), r1 = vec4(0.0f);
+    float lmin = 3.402823466e+38f, lmax = -3.402823466e+38f;
+    if (t < K4) {
+        r0 = LOAD_F4_MODE(bIn, row4 + t, pc.isFp16);
+        lmin = min(min(r0.x, r0.y), min(r0.z, r0.w));
+        lmax = max(max(r0.x, r0.y), max(r0.z, r0.w));
+    }
+    if (t + 64u < K4) {
+        r1 = LOAD_F4_MODE(bIn, row4 + t + 64u, pc.isFp16);
+        lmin = min(lmin, min(min(r1.x, r1.y), min(r1.z, r1.w)));
+        lmax = max(lmax, max(max(r1.x, r1.y), max(r1.z, r1.w)));
+    }
+
+    float wmin = subgroupMin(lmin), wmax = subgroupMax(lmax);
+    if (subgroupElect()) { gs_qmin[gl_SubgroupID] = wmin; gs_qmax[gl_SubgroupID] = wmax; }
+    GROUP_SYNC();
+
+    precise float xmin = gs_qmin[0], xmax = gs_qmax[0];
+    for (uint w = 1u; w < gl_NumSubgroups; ++w) {
+        xmin = min(xmin, gs_qmin[w]);
+        xmax = max(xmax, gs_qmax[w]);
+    }
+    precise float sc, inv_sc, center;
+    det_quant_scales(xmin, xmax, sc, inv_sc, center);
+    if (t == 0u) {
+        bOutSc.d[m] = sc;
+        bOutMn.d[m] = center;
+    }
+    uint outBase = m * pc.K_pad4;
+    if (t < pc.K_pad4)       bOutI8.d[outBase + t]       = (t < K4)       ? quant_f4_to_u32(r0, xmin, inv_sc) : 0u;
+    if (t + 64u < pc.K_pad4) bOutI8.d[outBase + t + 64u] = (t + 64u < K4) ? quant_f4_to_u32(r1, xmin, inv_sc) : 0u;
+}
+
+#elif defined(K_QUANT_ACT_256)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BIn    { uvec2 d[]; } bIn;
+layout(std430, set = 0, binding = 1) writeonly buffer BOutI8 { uint  d[]; } bOutI8;
+layout(std430, set = 0, binding = 2) writeonly buffer BOutSc { float d[]; } bOutSc;
+layout(std430, set = 0, binding = 3) writeonly buffer BOutMn { float d[]; } bOutMn;
+layout(push_constant) uniform PC { uint M, K_in, K_pad4, isFp16; } pc;
+shared float gs_qmin[32];
+shared float gs_qmax[32];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.M) return;
+    uint t = gl_LocalInvocationID.x;
+    uint K4 = pc.K_in >> 2;
+    uint row4 = m * K4;
+
+    vec4 r0 = vec4(0.0f), r1 = vec4(0.0f), r2 = vec4(0.0f);
+    float lmin = 3.402823466e+38f, lmax = -3.402823466e+38f;
+    bool singlePass = (K4 <= 768u);
+    if (singlePass) {
+        if (t < K4) {
+            r0 = LOAD_F4_MODE(bIn, row4 + t, pc.isFp16);
+            lmin = min(min(r0.x, r0.y), min(r0.z, r0.w));
+            lmax = max(max(r0.x, r0.y), max(r0.z, r0.w));
+        }
+        if (t + 256u < K4) {
+            r1 = LOAD_F4_MODE(bIn, row4 + t + 256u, pc.isFp16);
+            lmin = min(lmin, min(min(r1.x, r1.y), min(r1.z, r1.w)));
+            lmax = max(lmax, max(max(r1.x, r1.y), max(r1.z, r1.w)));
+        }
+        if (t + 512u < K4) {
+            r2 = LOAD_F4_MODE(bIn, row4 + t + 512u, pc.isFp16);
+            lmin = min(lmin, min(min(r2.x, r2.y), min(r2.z, r2.w)));
+            lmax = max(lmax, max(max(r2.x, r2.y), max(r2.z, r2.w)));
+        }
+    } else {
+        for (uint k = t; k < K4; k += 256u) {
+            vec4 v = LOAD_F4_MODE(bIn, row4 + k, pc.isFp16);
+            lmin = min(lmin, min(min(v.x, v.y), min(v.z, v.w)));
+            lmax = max(lmax, max(max(v.x, v.y), max(v.z, v.w)));
+        }
+    }
+
+    float wmin = subgroupMin(lmin), wmax = subgroupMax(lmax);
+    if (subgroupElect()) { gs_qmin[gl_SubgroupID] = wmin; gs_qmax[gl_SubgroupID] = wmax; }
+    GROUP_SYNC();
+
+    precise float xmin = gs_qmin[0], xmax = gs_qmax[0];
+    for (uint w = 1u; w < gl_NumSubgroups; ++w) {
+        xmin = min(xmin, gs_qmin[w]);
+        xmax = max(xmax, gs_qmax[w]);
+    }
+    precise float sc, inv_sc, center;
+    det_quant_scales(xmin, xmax, sc, inv_sc, center);
+    if (t == 0u) {
+        bOutSc.d[m] = sc;
+        bOutMn.d[m] = center;
+    }
+    uint outBase = m * pc.K_pad4;
+    if (singlePass) {
+        if (t < pc.K_pad4)        bOutI8.d[outBase + t]        = (t < K4)        ? quant_f4_to_u32(r0, xmin, inv_sc) : 0u;
+        if (t + 256u < pc.K_pad4) bOutI8.d[outBase + t + 256u] = (t + 256u < K4) ? quant_f4_to_u32(r1, xmin, inv_sc) : 0u;
+        if (t + 512u < pc.K_pad4) bOutI8.d[outBase + t + 512u] = (t + 512u < K4) ? quant_f4_to_u32(r2, xmin, inv_sc) : 0u;
+    } else {
+        for (uint k = t; k < pc.K_pad4; k += 256u) {
+            uint pk = (k < K4) ? quant_f4_to_u32(LOAD_F4_MODE(bIn, row4 + k, pc.isFp16), xmin, inv_sc) : 0u;
+            bOutI8.d[outBase + k] = pk;
+        }
+    }
+}
+
+// ============================================================================
+// 2. Fused Data-Movement + Quantization Shaders
+// ============================================================================
+#elif defined(K_IM2COL_QUANT_PCONV)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BIn    { uvec2 d[]; } bIn;
+layout(std430, set = 0, binding = 1) writeonly buffer BOutI8 { uint  d[]; } bOutI8;
+layout(std430, set = 0, binding = 2) writeonly buffer BOutSc { float d[]; } bOutSc;
+layout(std430, set = 0, binding = 3) writeonly buffer BOutMn { float d[]; } bOutMn;
+layout(push_constant) uniform PC { uint H, W, C, N1, K_pad4, y0, rows, isFp16; } pc;
+shared float gs_qmin[32];
+shared float gs_qmax[32];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint M = pc.rows * pc.W;
+    if (m >= M) return;
+    uint t = gl_LocalInvocationID.x;
+    int y = int(pc.y0 + m / pc.W);
+    int x = int(m % pc.W);
+    uint C4 = pc.C >> 2;
+    uint N1_4 = pc.N1 >> 2;
+    uint total_f4 = 9u * N1_4;
+
+    vec4 reg[4];
+    float lmin = 3.402823466e+38f, lmax = -3.402823466e+38f;
+    bool singlePass = (total_f4 <= 256u);
+    if (singlePass) {
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            uint i = t + r * 64u;
+            vec4 v = vec4(0.0f);
+            if (i < total_f4) {
+                uint kidx = i / N1_4;
+                uint c4 = i - kidx * N1_4;
+                int iy = y + int(kidx / 3u) - 1;
+                int ix = x + int(kidx % 3u) - 1;
+                if (iy >= 0 && iy < int(pc.H) && ix >= 0 && ix < int(pc.W)) {
+                    v = LOAD_F4_MODE(bIn, (uint(iy) * pc.W + uint(ix)) * C4 + c4, pc.isFp16);
+                }
+                lmin = min(lmin, min(min(v.x, v.y), min(v.z, v.w)));
+                lmax = max(lmax, max(max(v.x, v.y), max(v.z, v.w)));
+            }
+            reg[r] = v;
+        }
+    } else {
+        for (uint i = t; i < total_f4; i += 64u) {
+            uint kidx = i / N1_4, c4 = i - kidx * N1_4;
+            int iy = y + int(kidx / 3u) - 1, ix = x + int(kidx % 3u) - 1;
+            vec4 v = vec4(0.0f);
+            if (iy >= 0 && iy < int(pc.H) && ix >= 0 && ix < int(pc.W))
+                v = LOAD_F4_MODE(bIn, (uint(iy) * pc.W + uint(ix)) * C4 + c4, pc.isFp16);
+            lmin = min(lmin, min(min(v.x, v.y), min(v.z, v.w)));
+            lmax = max(lmax, max(max(v.x, v.y), max(v.z, v.w)));
+        }
+    }
+
+    float wmin = subgroupMin(lmin), wmax = subgroupMax(lmax);
+    if (subgroupElect()) { gs_qmin[gl_SubgroupID] = wmin; gs_qmax[gl_SubgroupID] = wmax; }
+    GROUP_SYNC();
+    precise float xmin = gs_qmin[0], xmax = gs_qmax[0];
+    for (uint w = 1u; w < gl_NumSubgroups; ++w) { xmin = min(xmin, gs_qmin[w]); xmax = max(xmax, gs_qmax[w]); }
+    precise float sc, inv_sc, center;
+    det_quant_scales(xmin, xmax, sc, inv_sc, center);
+    if (t == 0u) { bOutSc.d[m] = sc; bOutMn.d[m] = center; }
+
+    uint outBase = m * pc.K_pad4;
+    if (singlePass) {
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            uint i = t + r * 64u;
+            if (i < pc.K_pad4) bOutI8.d[outBase + i] = (i < total_f4) ? quant_f4_to_u32(reg[r], xmin, inv_sc) : 0u;
+        }
+    } else {
+        for (uint i = t; i < pc.K_pad4; i += 64u) {
+            uint pk = 0u;
+            if (i < total_f4) {
+                uint kidx = i / N1_4, c4 = i - kidx * N1_4;
+                int iy = y + int(kidx / 3u) - 1, ix = x + int(kidx % 3u) - 1;
+                vec4 v = vec4(0.0f);
+                if (iy >= 0 && iy < int(pc.H) && ix >= 0 && ix < int(pc.W))
+                    v = LOAD_F4_MODE(bIn, (uint(iy) * pc.W + uint(ix)) * C4 + c4, pc.isFp16);
+                pk = quant_f4_to_u32(v, xmin, inv_sc);
+            }
+            bOutI8.d[outBase + i] = pk;
+        }
+    }
+}
+
+#elif defined(K_MERGE_QUANT_PCONV)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BPconv { uvec2 d[]; } bPconv;
+layout(std430, set = 0, binding = 1) readonly  buffer BX     { uvec2 d[]; } bX;
+layout(std430, set = 0, binding = 2) writeonly buffer BOutI8 { uint  d[]; } bOutI8;
+layout(std430, set = 0, binding = 3) writeonly buffer BOutSc { float d[]; } bOutSc;
+layout(std430, set = 0, binding = 4) writeonly buffer BOutMn { float d[]; } bOutMn;
+layout(push_constant) uniform PC { uint M, C, N1, isFp16, offN1, offX; } pc;
+shared float gs_qmin[32];
+shared float gs_qmax[32];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.M) return;
+    uint t = gl_LocalInvocationID.x;
+    uint C4 = pc.C >> 2, N1_4 = pc.N1 >> 2;
+    uint pBase4 = (pc.offN1 >> 2) + m * N1_4;
+    uint xBase4 = (pc.offX >> 2) + m * C4;
+
+    vec4 reg[3];
+    float lmin = 3.402823466e+38f, lmax = -3.402823466e+38f;
+    [[unroll]] for (uint r = 0u; r < 3u; ++r) {
+        uint k = t + r * 64u;
+        vec4 v = vec4(0.0f);
+        if (k < C4) {
+            v = (k < N1_4) ? LOAD_F4_MODE(bPconv, pBase4 + k, pc.isFp16)
+                           : LOAD_F4_MODE(bX,     xBase4 + k, pc.isFp16);
+            lmin = min(lmin, min(min(v.x, v.y), min(v.z, v.w)));
+            lmax = max(lmax, max(max(v.x, v.y), max(v.z, v.w)));
+        }
+        reg[r] = v;
+    }
+
+    float wmin = subgroupMin(lmin), wmax = subgroupMax(lmax);
+    if (subgroupElect()) { gs_qmin[gl_SubgroupID] = wmin; gs_qmax[gl_SubgroupID] = wmax; }
+    GROUP_SYNC();
+    precise float xmin = gs_qmin[0], xmax = gs_qmax[0];
+    for (uint w = 1u; w < gl_NumSubgroups; ++w) { xmin = min(xmin, gs_qmin[w]); xmax = max(xmax, gs_qmax[w]); }
+    precise float sc, inv_sc, center;
+    det_quant_scales(xmin, xmax, sc, inv_sc, center);
+    if (t == 0u) { bOutSc.d[m] = sc; bOutMn.d[m] = center; }
+
+    uint outBase = m * C4;
+    [[unroll]] for (uint r = 0u; r < 3u; ++r) {
+        uint k = t + r * 64u;
+        if (k < C4) bOutI8.d[outBase + k] = quant_f4_to_u32(reg[r], xmin, inv_sc);
+    }
+}
+
+#elif defined(K_PACK2X2_QUANT)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BIn    { uvec2 d[]; } bIn;
+layout(std430, set = 0, binding = 1) writeonly buffer BOutI8 { uint  d[]; } bOutI8;
+layout(std430, set = 0, binding = 2) writeonly buffer BOutSc { float d[]; } bOutSc;
+layout(std430, set = 0, binding = 3) writeonly buffer BOutMn { float d[]; } bOutMn;
+layout(push_constant) uniform PC { uint H, W, C, isFp16; } pc;
+shared float gs_qmin[32];
+shared float gs_qmax[32];
+
+void main() {
+    uint Ho = pc.H >> 1, Wo = pc.W >> 1;
+    uint m = gl_WorkGroupID.x;
+    if (m >= Ho * Wo) return;
+    uint yo = m / Wo, xo = m % Wo;
+    uint t = gl_LocalInvocationID.x;
+    uint C4 = pc.C >> 2, K4 = 4u * C4;
+
+    vec4 reg[2];
+    float lmin = 3.402823466e+38f, lmax = -3.402823466e+38f;
+    [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+        uint k = t + r * 256u;
+        vec4 v = vec4(0.0f);
+        if (k < K4) {
+            uint sub = k / C4, c4 = k - sub * C4;
+            uint sy = yo * 2u + (sub >> 1), sx = xo * 2u + (sub & 1u);
+            v = LOAD_F4_MODE(bIn, (sy * pc.W + sx) * C4 + c4, pc.isFp16);
+            lmin = min(lmin, min(min(v.x, v.y), min(v.z, v.w)));
+            lmax = max(lmax, max(max(v.x, v.y), max(v.z, v.w)));
+        }
+        reg[r] = v;
+    }
+
+    float wmin = subgroupMin(lmin), wmax = subgroupMax(lmax);
+    if (subgroupElect()) { gs_qmin[gl_SubgroupID] = wmin; gs_qmax[gl_SubgroupID] = wmax; }
+    GROUP_SYNC();
+    precise float xmin = gs_qmin[0], xmax = gs_qmax[0];
+    for (uint w = 1u; w < gl_NumSubgroups; ++w) { xmin = min(xmin, gs_qmin[w]); xmax = max(xmax, gs_qmax[w]); }
+    precise float sc, inv_sc, center;
+    det_quant_scales(xmin, xmax, sc, inv_sc, center);
+    if (t == 0u) { bOutSc.d[m] = sc; bOutMn.d[m] = center; }
+
+    uint outBase = m * K4;
+    [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+        uint k = t + r * 256u;
+        if (k < K4) bOutI8.d[outBase + k] = quant_f4_to_u32(reg[r], xmin, inv_sc);
+    }
+}
+
+#elif defined(K_UNPACK_2X2)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BIn  { uvec2 d[]; } bIn;
+layout(std430, set = 0, binding = 1) writeonly buffer BOut { uvec2 d[]; } bOut;
+layout(push_constant) uniform PC { uint H, W, C, isFp16; } pc;
+
+void main() {
+    uint C4 = pc.C >> 2;
+    uint total = pc.H * pc.W * 4u * C4;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+    uint c4 = idx % C4, rem = idx / C4;
+    uint sub = rem & 3u, pix = rem >> 2;
+    uint y = pix / pc.W, x = pix % pc.W, Wo = pc.W * 2u;
+    uint dstIdx = ((y * 2u + (sub >> 1)) * Wo + (x * 2u + (sub & 1u))) * C4 + c4;
+    if (pc.isFp16 != 0u) {
+        bOut.d[dstIdx] = bIn.d[idx];
+    } else {
+        bOut.d[dstIdx * 2u]      = bIn.d[idx * 2u];
+        bOut.d[dstIdx * 2u + 1u] = bIn.d[idx * 2u + 1u];
+    }
+}
+
+#elif defined(K_CONCAT960_QUANT)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BCtx   { vec4  d[]; } bCtx;
+layout(std430, set = 0, binding = 1) readonly  buffer BYhat  { vec4  d[]; } bYhat;
+layout(std430, set = 0, binding = 2) writeonly buffer BOutI8 { uint  d[]; } bOutI8;
+layout(std430, set = 0, binding = 3) writeonly buffer BOutSc { float d[]; } bOutSc;
+layout(std430, set = 0, binding = 4) writeonly buffer BOutMn { float d[]; } bOutMn;
+layout(push_constant) uniform PC { uint M; } pc;
+shared float gs_qmin[32];
+shared float gs_qmax[32];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.M) return;
+    uint t = gl_LocalInvocationID.x;
+
+    vec4 v = vec4(0.0f);
+    float lmin = 3.402823466e+38f, lmax = -3.402823466e+38f;
+    if (t < 240u) {
+        if (t < 160u) v = bCtx.d[m * 160u + t];
+        else          v = bYhat.d[m * 80u + (t - 160u)];
+        lmin = min(min(v.x, v.y), min(v.z, v.w));
+        lmax = max(max(v.x, v.y), max(v.z, v.w));
+    }
+
+    float wmin = subgroupMin(lmin), wmax = subgroupMax(lmax);
+    if (subgroupElect()) { gs_qmin[gl_SubgroupID] = wmin; gs_qmax[gl_SubgroupID] = wmax; }
+    GROUP_SYNC();
+    precise float xmin = gs_qmin[0], xmax = gs_qmax[0];
+    for (uint w = 1u; w < gl_NumSubgroups; ++w) { xmin = min(xmin, gs_qmin[w]); xmax = max(xmax, gs_qmax[w]); }
+    precise float sc, inv_sc, center;
+    det_quant_scales(xmin, xmax, sc, inv_sc, center);
+    if (t == 0u) { bOutSc.d[m] = sc; bOutMn.d[m] = center; }
+    if (t < 240u) bOutI8.d[m * 240u + t] = quant_f4_to_u32(v, xmin, inv_sc);
+}
+
+#elif defined(K_DWCONV3X3_QUANT_960)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BX     { vec4  d[]; } bX;
+layout(std430, set = 0, binding = 1) readonly  buffer BW     { vec4  d[]; } bW;
+layout(std430, set = 0, binding = 2) readonly  buffer BB     { vec4  d[]; } bB;
+layout(std430, set = 0, binding = 3) writeonly buffer BOutI8 { uint  d[]; } bOutI8;
+layout(std430, set = 0, binding = 4) writeonly buffer BOutSc { float d[]; } bOutSc;
+layout(std430, set = 0, binding = 5) writeonly buffer BOutMn { float d[]; } bOutMn;
+layout(push_constant) uniform PC { uint H, W; } pc;
+shared float gs_qmin[32];
+shared float gs_qmax[32];
+
+void main() {
+    int y = int(gl_WorkGroupID.y);
+    int x0 = int(gl_WorkGroupID.x * 8u);
+    if (y >= int(pc.H) || x0 >= int(pc.W)) return;
+    uint t = gl_LocalInvocationID.x;
+    bool activeT = (t < 240u);
+
+    vec4 w[9];
+    vec4 bias = vec4(0.0f);
+    vec4 tL = vec4(0.0f), tM = vec4(0.0f), tR = vec4(0.0f);
+    vec4 mL = vec4(0.0f), mM = vec4(0.0f), mR = vec4(0.0f);
+    vec4 bL = vec4(0.0f), bM = vec4(0.0f), bR = vec4(0.0f);
+
+    bool hasTop = (y > 0);
+    bool hasBot = (y + 1 < int(pc.H));
+    uint rowStride = pc.W * 240u;
+    uint topRow = uint(max(y - 1, 0)) * rowStride;
+    uint midRow = uint(y) * rowStride;
+    uint botRow = uint(min(y + 1, int(pc.H) - 1)) * rowStride;
+
+    if (activeT) {
+        bias = bB.d[t];
+        [[unroll]] for (uint k = 0u; k < 9u; ++k) w[k] = bW.d[k * 240u + t];
+        if (x0 - 1 >= 0) {
+            uint cOff = uint(x0 - 1) * 240u + t;
+            if (hasTop) tL = bX.d[topRow + cOff];
+            mL = bX.d[midRow + cOff];
+            if (hasBot) bL = bX.d[botRow + cOff];
+        }
+        {
+            uint cOff = uint(x0) * 240u + t;
+            if (hasTop) tM = bX.d[topRow + cOff];
+            mM = bX.d[midRow + cOff];
+            if (hasBot) bM = bX.d[botRow + cOff];
+        }
+    }
+
+    for (int px = 0; px < 8; ++px) {
+        int x = x0 + px;
+        if (x >= int(pc.W)) break;
+
+        if (activeT) {
+            if (x + 1 < int(pc.W)) {
+                uint cOff = uint(x + 1) * 240u + t;
+                tR = hasTop ? bX.d[topRow + cOff] : vec4(0.0f);
+                mR = bX.d[midRow + cOff];
+                bR = hasBot ? bX.d[botRow + cOff] : vec4(0.0f);
+            } else {
+                tR = vec4(0.0f); mR = vec4(0.0f); bR = vec4(0.0f);
+            }
+        }
+
+        precise vec4 acc = bias;
+        float lmin = 3.402823466e+38f, lmax = -3.402823466e+38f;
+        if (activeT) {
+            if (hasTop) {
+                if (x > 0)             { precise vec4 p = tL * w[0]; acc = acc + p; }
+                                       { precise vec4 p = tM * w[1]; acc = acc + p; }
+                if (x + 1 < int(pc.W)) { precise vec4 p = tR * w[2]; acc = acc + p; }
+            }
+            {
+                if (x > 0)             { precise vec4 p = mL * w[3]; acc = acc + p; }
+                                       { precise vec4 p = mM * w[4]; acc = acc + p; }
+                if (x + 1 < int(pc.W)) { precise vec4 p = mR * w[5]; acc = acc + p; }
+            }
+            if (hasBot) {
+                if (x > 0)             { precise vec4 p = bL * w[6]; acc = acc + p; }
+                                       { precise vec4 p = bM * w[7]; acc = acc + p; }
+                if (x + 1 < int(pc.W)) { precise vec4 p = bR * w[8]; acc = acc + p; }
+            }
+            lmin = min(min(acc.x, acc.y), min(acc.z, acc.w));
+            lmax = max(max(acc.x, acc.y), max(acc.z, acc.w));
+        }
+
+        float wmin = subgroupMin(lmin), wmax = subgroupMax(lmax);
+        if (subgroupElect()) { gs_qmin[gl_SubgroupID] = wmin; gs_qmax[gl_SubgroupID] = wmax; }
+        GROUP_SYNC();
+
+        precise float xmin = gs_qmin[0], xmax = gs_qmax[0];
+        for (uint wi = 1u; wi < gl_NumSubgroups; ++wi) { xmin = min(xmin, gs_qmin[wi]); xmax = max(xmax, gs_qmax[wi]); }
+        precise float sc, inv_sc, center;
+        det_quant_scales(xmin, xmax, sc, inv_sc, center);
+        uint m = uint(y) * pc.W + uint(x);
+        if (t == 0u) { bOutSc.d[m] = sc; bOutMn.d[m] = center; }
+        if (activeT) { bOutI8.d[m * 240u + t] = quant_f4_to_u32(acc, xmin, inv_sc); }
+
+        tL = tM; tM = tR;
+        mL = mM; mM = mR;
+        bL = bM; bM = bR;
+        GROUP_SYNC();
+    }
+}
+
+// ============================================================================
+// 3. Fused GPU RGB Input & Output Transform Shaders
+// ============================================================================
+#elif defined(K_CONV4X4_DOWN_U8_F16)
+layout(local_size_x = 192, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BRgb { uint  d[]; } bRgb;
+layout(std430, set = 0, binding = 1) readonly  buffer BW   { vec4  d[]; } bW;
+layout(std430, set = 0, binding = 2) readonly  buffer BB   { float d[]; } bB;
+layout(std430, set = 0, binding = 3) writeonly buffer BOut { uint  d[]; } bOut;
+layout(push_constant) uniform PC { uint w, h, stride, Wp, Hp, pad_l, pad_t; } pc;
+shared float gs_rgb[4][10][3];
+
+void main() {
+    uint Ho = pc.Hp >> 1, Wo = pc.Wp >> 1;
+    uint yo = gl_WorkGroupID.y, xoBase = gl_WorkGroupID.x * 4u;
+    if (yo >= Ho) return;
+    uint t = gl_LocalInvocationID.x;
+
+    if (t < 120u) {
+        uint c = t % 3u, rem = t / 3u;
+        uint lx = rem % 10u, ly = rem / 10u;
+        int iy = int(yo * 2u) - 1 + int(ly);
+        int ix = int(xoBase * 2u) - 1 + int(lx);
+        float v = 0.0f;
+        if (iy >= int(pc.pad_t) && iy < int(pc.pad_t + pc.h) && ix >= int(pc.pad_l) && ix < int(pc.pad_l + pc.w)) {
+            uint bytePos = uint(iy - int(pc.pad_t)) * pc.stride + uint(ix - int(pc.pad_l)) * 3u + c;
+            uint word = bRgb.d[bytePos >> 2];
+            uint bval = (word >> ((bytePos & 3u) * 8u)) & 0xFFu;
+            v = float(bval) * (1.0f / 255.0f);
+        }
+        gs_rgb[ly][lx][c] = v;
+    }
+    GROUP_SYNC();
+
+    uint pair = t % 48u;
+    uint px   = t / 48u;
+    uint xo   = xoBase + px;
+    if (xo < Wo) {
+        uint c0 = pair * 2u, c1 = c0 + 1u;
+        float a0 = bB.d[c0];
+        float a1 = bB.d[c1];
+        uint w0Base4 = c0 * 12u, w1Base4 = c1 * 12u;
+        uint bx = px * 2u;
+        [[unroll]] for (uint ky = 0u; ky < 4u; ++ky) {
+            vec4 v0 = vec4(gs_rgb[ky][bx+0][0], gs_rgb[ky][bx+0][1], gs_rgb[ky][bx+0][2], gs_rgb[ky][bx+1][0]);
+            vec4 v1 = vec4(gs_rgb[ky][bx+1][1], gs_rgb[ky][bx+1][2], gs_rgb[ky][bx+2][0], gs_rgb[ky][bx+2][1]);
+            vec4 v2 = vec4(gs_rgb[ky][bx+2][2], gs_rgb[ky][bx+3][0], gs_rgb[ky][bx+3][1], gs_rgb[ky][bx+3][2]);
+            uint rowOff4 = ky * 3u;
+            a0 += dot(v0, bW.d[w0Base4 + rowOff4 + 0u])
+                + dot(v1, bW.d[w0Base4 + rowOff4 + 1u])
+                + dot(v2, bW.d[w0Base4 + rowOff4 + 2u]);
+            a1 += dot(v0, bW.d[w1Base4 + rowOff4 + 0u])
+                + dot(v1, bW.d[w1Base4 + rowOff4 + 1u])
+                + dot(v2, bW.d[w1Base4 + rowOff4 + 2u]);
+        }
+        bOut.d[(yo * Wo + xo) * 48u + pair] = pack_h2(a0, a1);
+    }
+}
+
+#elif defined(K_DECONV4X4_UP_U8_F16)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BIn  { uvec2 d[]; } bIn;
+layout(std430, set = 0, binding = 1) readonly  buffer BW   { vec4  d[]; } bW;
+layout(std430, set = 0, binding = 2) readonly  buffer BB   { float d[]; } bB;
+layout(std430, set = 0, binding = 3) writeonly buffer BOut { uint  d[]; } bOut;
+layout(push_constant) uniform PC { uint H, W_in, orig_w, orig_h, pad_l, pad_t, output_bgra; } pc;
+shared uvec2 gs_dec[6][10][24];
+
+void main() {
+    uint yo0 = gl_WorkGroupID.y * 8u, xo0 = gl_WorkGroupID.x * 16u;
+    int iy0 = int(yo0 >> 1) - 1, ix0 = int(xo0 >> 1) - 1;
+    uint t = gl_LocalInvocationID.x;
+
+    for (uint idx = t; idx < 1440u; idx += 128u) {
+        uint c4 = idx % 24u, rem = idx / 24u;
+        uint lx = rem % 10u, ly = rem / 10u;
+        int iy = iy0 + int(ly), ix = ix0 + int(lx);
+        uvec2 v = uvec2(0u, 0u);
+        if (iy >= 0 && iy < int(pc.H) && ix >= 0 && ix < int(pc.W_in)) {
+            v = bIn.d[(uint(iy) * pc.W_in + uint(ix)) * 24u + c4];
+        }
+        gs_dec[ly][lx][c4] = v;
+    }
+    GROUP_SYNC();
+
+    uint yo = yo0 + (t >> 4), xo = xo0 + (t & 15u);
+    if (yo < pc.pad_t || yo >= pc.pad_t + pc.orig_h || xo < pc.pad_l || xo >= pc.pad_l + pc.orig_w) return;
+
+    int ky0 = int((yo + 1u) & 1u), kx0 = int((xo + 1u) & 1u);
+    float acc0 = bB.d[0];
+    float acc1 = bB.d[1];
+    float acc2 = bB.d[2];
+
+    [[unroll]] for (int ry = 0; ry < 2; ++ry) {
+        int ky = ky0 + ry * 2;
+        int sly = ((int(yo) + 1 - ky) >> 1) - iy0;
+        [[unroll]] for (int rx = 0; rx < 2; ++rx) {
+            int kx = kx0 + rx * 2;
+            int slx = ((int(xo) + 1 - kx) >> 1) - ix0;
+            uint w0Off4 = ((0u * 4u + uint(ky)) * 4u + uint(kx)) * 24u;
+            uint w1Off4 = ((1u * 4u + uint(ky)) * 4u + uint(kx)) * 24u;
+            uint w2Off4 = ((2u * 4u + uint(ky)) * 4u + uint(kx)) * 24u;
+            for (uint c4 = 0u; c4 < 24u; ++c4) {
+                vec4 x4 = unpack_h4(gs_dec[sly][slx][c4]);
+                acc0 += dot(x4, bW.d[w0Off4 + c4]);
+                acc1 += dot(x4, bW.d[w1Off4 + c4]);
+                acc2 += dot(x4, bW.d[w2Off4 + c4]);
+            }
+        }
+    }
+    uint r = uint(clamp(int(roundEven(clamp(acc0, 0.0f, 1.0f) * 255.0f)), 0, 255));
+    uint g = uint(clamp(int(roundEven(clamp(acc1, 0.0f, 1.0f) * 255.0f)), 0, 255));
+    uint b = uint(clamp(int(roundEven(clamp(acc2, 0.0f, 1.0f) * 255.0f)), 0, 255));
+    uint pk = (pc.output_bgra != 0u) ? (b | (g << 8) | (r << 16) | 0xFF000000u)
+                                     : (r | (g << 8) | (b << 16) | 0xFF000000u);
+    bOut.d[(yo - pc.pad_t) * pc.orig_w + (xo - pc.pad_l)] = pk;
+}
+
+// ============================================================================
+// 4. Bit-Exact Cross-Attention
+// ============================================================================
+#elif defined(K_CROSS_ATTN)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BQ   { vec4 d[]; } bQ;
+layout(std430, set = 0, binding = 1) readonly  buffer BK   { vec4 d[]; } bK;
+layout(std430, set = 0, binding = 2) readonly  buffer BV   { vec4 d[]; } bV;
+layout(std430, set = 0, binding = 3) readonly  buffer BO   { vec4 d[]; } bO;
+layout(std430, set = 0, binding = 4) writeonly buffer BOut { vec4 d[]; } bOut;
+layout(push_constant) uniform PC { uint H, W, C, win, heads, invSqrtBits; } pc;
+
+float det_rcpf(float x) {
+    uint bits = floatBitsToUint(x);
+    uint E = bits >> 23;
+    uint idx = (bits >> 19) & 15u;
+    precise float y = INIT_RCP_TBL[idx] * uintBitsToFloat((254u - E) << 23);
+    precise float p0 = x * y; precise float d0 = 2.0f - p0; y = y * d0;
+    precise float p1 = x * y; precise float d1 = 2.0f - p1; y = y * d1;
+    precise float p2 = x * y; precise float d2 = 2.0f - p2; y = y * d2;
+    return y;
+}
+
+float det_expf(float x) {
+    if (x < -80.0f) return 0.0f;
+    const float LOG2E  = 1.4426950408889634f;
+    const float LN2_HI = 0.693145751953125f;
+    const float LN2_LO = 1.4286067653301870e-6f;
+    precise float xle = x * LOG2E;
+    precise float xh  = xle + 0.5f;
+    precise float fn  = floor(xh);
+    int n = int(fn);
+    precise float mhi = fn * LN2_HI;
+    precise float r0  = x - mhi;
+    precise float mlo = fn * LN2_LO;
+    precise float r   = r0 - mlo;
+    precise float p = 0.0083333338f;
+    precise float q;
+    q = p * r; p = q + 0.041666668f;
+    q = p * r; p = q + 0.16666667f;
+    q = p * r; p = q + 0.5f;
+    q = p * r; p = q + 1.0f;
+    q = p * r; p = q + 1.0f;
+    return p * uintBitsToFloat(uint(n + 127) << 23);
+}
+
+shared vec4 gs_k4[64][5];
+shared vec4 gs_v4[64][5];
+
+void main() {
+    uint nTok = pc.win * pc.win;
+    uint i = gl_LocalInvocationID.x;
+    uint w2 = pc.W / pc.win;
+    uint head = gl_WorkGroupID.x % pc.heads;
+    uint winIdx = gl_WorkGroupID.x / pc.heads;
+    uint wy = winIdx / w2, wx = winIdx % w2;
+    uint c0_4 = head * 5u;
+    uint C4 = pc.C >> 2;
+
+    uint pix4 = 0u;
+    if (i < nTok) {
+        uint py = i / pc.win, px = i % pc.win;
+        pix4 = ((wy * pc.win + py) * pc.W + (wx * pc.win + px)) * C4 + c0_4;
+        [[unroll]] for (uint d4 = 0u; d4 < 5u; ++d4) {
+            gs_k4[i][d4] = bK.d[pix4 + d4];
+            gs_v4[i][d4] = bV.d[pix4 + d4];
+        }
+    }
+    GROUP_SYNC();
+    if (i >= nTok) return;
+
+    vec4 qi[5];
+    [[unroll]] for (uint d4 = 0u; d4 < 5u; ++d4) qi[d4] = bQ.d[pix4 + d4];
+
+    float scores[64];
+    float max_s = -1e30f;
+    precise float invSqrt = uintBitsToFloat(pc.invSqrtBits);
+    for (uint j = 0u; j < nTok; ++j) {
+        precise float dacc = 0.0f;
+        [[unroll]] for (uint d4 = 0u; d4 < 5u; ++d4) {
+            vec4 kj = gs_k4[j][d4];
+            precise float p0 = qi[d4].x * kj.x; dacc = dacc + p0;
+            precise float p1 = qi[d4].y * kj.y; dacc = dacc + p1;
+            precise float p2 = qi[d4].z * kj.z; dacc = dacc + p2;
+            precise float p3 = qi[d4].w * kj.w; dacc = dacc + p3;
+        }
+        precise float s = dacc * invSqrt;
+        scores[j] = s;
+        if (s > max_s) max_s = s;
+    }
+
+    precise float sum_e = 0.0f;
+    for (uint j = 0u; j < nTok; ++j) {
+        precise float d = scores[j] - max_s;
+        precise float e = det_expf(d);
+        scores[j] = e;
+        sum_e = sum_e + e;
+    }
+    precise float inv_sum = det_rcpf(sum_e);
+    for (uint j = 0u; j < nTok; ++j) {
+        precise float sj = scores[j] * inv_sum;
+        scores[j] = sj;
+    }
+
+    [[unroll]] for (uint d4 = 0u; d4 < 5u; ++d4) {
+        precise float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint j = 0u; j < nTok; ++j) {
+            precise float sj = scores[j];
+            vec4 vj = gs_v4[j][d4];
+            precise float q0 = sj * vj.x; a0 = a0 + q0;
+            precise float q1 = sj * vj.y; a1 = a1 + q1;
+            precise float q2 = sj * vj.z; a2 = a2 + q2;
+            precise float q3 = sj * vj.w; a3 = a3 + q3;
+        }
+        vec4 pr = bO.d[pix4 + d4];
+        precise float o0 = a0 + pr.x, o1 = a1 + pr.y, o2 = a2 + pr.z, o3 = a3 + pr.w;
+        bOut.d[pix4 + d4] = vec4(o0, o1, o2, o3);
+    }
+}
+
+// ============================================================================
+// 5. HPCM Scale Transitions & 4-Wide Entropy Coding Helpers
+// ============================================================================
+#elif defined(K_EXTRACT_S1_CTX)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BCommon { uvec4 d[]; } bCommon;
+layout(std430, set = 0, binding = 1) writeonly buffer BOut    { uvec4 d[]; } bOut;
+layout(push_constant) uniform PC { uint Hy, Wy; } pc;
+
+void main() {
+    uint H4 = pc.Hy >> 2, W4 = pc.Wy >> 2;
+    uint total = H4 * W4 * 160u;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+    uint c4 = idx % 160u, pix = idx / 160u;
+    uint y1 = pix / W4, x1 = pix % W4;
+    uint is_mn = (c4 >= 80u) ? 1u : 0u;
+    uint ch4 = c4 - is_mn * 80u;
+    uint g = ch4 / 10u, q = g >> 1;
+    uint sy = 2u * (2u * y1 + (q >> 1)) + uint(S2_DY_H[g]);
+    uint sx = 2u * (2u * x1 + (q & 1u)) + uint(S2_DX_H[g]);
+    bOut.d[pix * 160u + c4] = bCommon.d[(sy * pc.Wy + sx) * 160u + c4];
+}
+
+#elif defined(K_EXTRACT_Y_S1_S2)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BY     { uvec4 d[]; } bY;
+layout(std430, set = 0, binding = 1) writeonly buffer BOutS2 { uvec4 d[]; } bOutS2;
+layout(std430, set = 0, binding = 2) writeonly buffer BOutS1 { uvec4 d[]; } bOutS1;
+layout(push_constant) uniform PC { uint Hy, Wy; } pc;
+
+void main() {
+    uint H2 = pc.Hy >> 1, W2 = pc.Wy >> 1;
+    uint total = H2 * W2 * 80u;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+    uint ch4 = idx % 80u, pix2 = idx / 80u;
+    uint y2 = pix2 / W2, x2 = pix2 % W2;
+    uint g = ch4 / 10u;
+    uint sy = 2u * y2 + uint(S2_DY_H[g]);
+    uint sx = 2u * x2 + uint(S2_DX_H[g]);
+    uvec4 v = bY.d[(sy * pc.Wy + sx) * 80u + ch4];
+    bOutS2.d[pix2 * 80u + ch4] = v;
+    uint q = g >> 1;
+    if ((y2 & 1u) == (q >> 1) && (x2 & 1u) == (q & 1u)) {
+        uint W4 = W2 >> 1;
+        bOutS1.d[((y2 >> 1) * W4 + (x2 >> 1)) * 80u + ch4] = v;
+    }
+}
+
+#elif defined(K_TRANS_S1_TO_S2)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BCtxS1   { uvec4 d[]; } bCtxS1;
+layout(std430, set = 0, binding = 1) readonly  buffer BYhatS1  { uvec4 d[]; } bYhatS1;
+layout(std430, set = 0, binding = 2) readonly  buffer BCommon  { uvec4 d[]; } bCommon;
+layout(std430, set = 0, binding = 3) writeonly buffer BOutCtx  { uvec4 d[]; } bOutCtx;
+layout(std430, set = 0, binding = 4) writeonly buffer BOutYhat { uvec4 d[]; } bOutYhat;
+layout(push_constant) uniform PC { uint Hy, Wy; } pc;
+
+void main() {
+    uint H2 = pc.Hy >> 1, W2 = pc.Wy >> 1, W4 = W2 >> 1;
+    uint total = H2 * W2 * 80u;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+    uint ch4 = idx % 80u, pix2 = idx / 80u;
+    uint y2 = pix2 / W2, x2 = pix2 % W2;
+    uint g = ch4 / 10u, q = g >> 1;
+    uint skip_qy = q >> 1, skip_qx = q & 1u;
+
+    uvec4 sc_v, mn_v, yh_v;
+    if ((y2 & 1u) == skip_qy && (x2 & 1u) == skip_qx) {
+        uint p1 = (y2 >> 1) * W4 + (x2 >> 1);
+        sc_v = bCtxS1.d[p1 * 160u + ch4];
+        mn_v = bCtxS1.d[p1 * 160u + 80u + ch4];
+        yh_v = bYhatS1.d[p1 * 80u + ch4];
+    } else {
+        uint pair = y2 >> 1, halfW2 = W2 >> 1;
+        uint rem = (skip_qy == 0u) ? (((y2 & 1u) == 0u) ? (x2 >> 1) : (halfW2 + x2))
+                                   : (((y2 & 1u) == 0u) ? x2 : (W2 + (x2 >> 1)));
+        uint src_skip_x = (g >= 4u) ? 1u : 0u;
+        uint sy2 = (rem < halfW2) ? (2u * pair) : (2u * pair + 1u);
+        uint sx2 = (rem < halfW2) ? (2u * rem + (1u - src_skip_x)) : (rem - halfW2);
+        uint sp = (2u * sy2 + uint(S2_DY_H[g])) * pc.Wy + (2u * sx2 + uint(S2_DX_H[g]));
+        sc_v = bCommon.d[sp * 160u + ch4];
+        mn_v = bCommon.d[sp * 160u + 80u + ch4];
+        yh_v = uvec4(0u);
+    }
+    bOutCtx.d[pix2 * 160u + ch4]       = sc_v;
+    bOutCtx.d[pix2 * 160u + 80u + ch4] = mn_v;
+    bOutYhat.d[pix2 * 80u + ch4]       = yh_v;
+}
+
+#elif defined(K_TRANS_S2_TO_S3)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BCtxS2   { uvec4 d[]; } bCtxS2;
+layout(std430, set = 0, binding = 1) readonly  buffer BYhatS2  { uvec4 d[]; } bYhatS2;
+layout(std430, set = 0, binding = 2) readonly  buffer BCommon  { uvec4 d[]; } bCommon;
+layout(std430, set = 0, binding = 3) writeonly buffer BOutCtx  { uvec4 d[]; } bOutCtx;
+layout(std430, set = 0, binding = 4) writeonly buffer BOutYhat { uvec4 d[]; } bOutYhat;
+layout(push_constant) uniform PC { uint Hy, Wy; } pc;
+
+void main() {
+    uint W2 = pc.Wy >> 1;
+    uint total = pc.Hy * pc.Wy * 80u;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+    uint ch4 = idx % 80u, pix = idx / 80u;
+    uint y = pix / pc.Wy, x = pix % pc.Wy;
+    uint g = ch4 / 10u;
+
+    uvec4 sc_v, mn_v, yh_v;
+    if (int(y & 1u) == S2_DY_H[g] && int(x & 1u) == S2_DX_H[g]) {
+        uint p2 = (y >> 1) * W2 + (x >> 1);
+        sc_v = bCtxS2.d[p2 * 160u + ch4];
+        mn_v = bCtxS2.d[p2 * 160u + 80u + ch4];
+        yh_v = bYhatS2.d[p2 * 80u + ch4];
+    } else {
+        sc_v = bCommon.d[pix * 160u + ch4];
+        mn_v = bCommon.d[pix * 160u + 80u + ch4];
+        yh_v = uvec4(0u);
+    }
+    bOutCtx.d[pix * 160u + ch4]       = sc_v;
+    bOutCtx.d[pix * 160u + 80u + ch4] = mn_v;
+    bOutYhat.d[pix * 80u + ch4]       = yh_v;
+}
+
+#elif defined(K_ENCODE_STEP)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BCtx     { vec4  d[]; } bCtx;
+layout(std430, set = 0, binding = 1) readonly  buffer BY       { vec4  d[]; } bY;
+layout(std430, set = 0, binding = 2) readonly  buffer BTbl     { float d[]; } bTbl;
+layout(std430, set = 0, binding = 3) writeonly buffer BYhat    { vec4  d[]; } bYhat;
+layout(std430, set = 0, binding = 4) writeonly buffer BOutYq   { uvec2 d[]; } bOutYq;
+layout(std430, set = 0, binding = 5) writeonly buffer BOutSidx { uint  d[]; } bOutSidx;
+layout(push_constant) uniform PC { uint H, W, mode, step, outOff; } pc;
+
+uint scale_lookup(float s) {
+    if (s <= bTbl.d[0])  return 0u;
+    if (s >  bTbl.d[58]) return 59u;
+    int lo = 0, hi = 59;
+    for (int it = 0; it < 6; ++it) {
+        int mid = (lo + hi) >> 1;
+        if (s > bTbl.d[mid]) lo = mid + 1;
+        else hi = mid;
+    }
+    return uint(lo);
+}
+
+void main() {
+    uint activeC4 = (pc.mode == 0u) ? 40u : ((pc.mode == 1u) ? 20u : 10u);
+    uint total4 = pc.H * pc.W * activeC4;
+    uint idx4 = gl_GlobalInvocationID.x;
+    if (idx4 >= total4) return;
+    uint ch4 = idx4 % activeC4, pix = idx4 / activeC4;
+    uint py = pix / pc.W, px = pix % pc.W;
+    uint fc4 = step_full_ch4(py, px, ch4, pc.mode, pc.step);
+
+    vec4 sc = bCtx.d[pix * 160u + fc4];
+    vec4 mn = bCtx.d[pix * 160u + 80u + fc4];
+    vec4 yv = bY.d[pix * 80u + fc4];
+
+    precise float d0 = yv.x - mn.x, d1 = yv.y - mn.y, d2 = yv.z - mn.z, d3 = yv.w - mn.w;
+    int q0 = int(roundEven(d0)), q1 = int(roundEven(d1)), q2 = int(roundEven(d2)), q3 = int(roundEven(d3));
+    precise float h0 = float(q0) + mn.x, h1 = float(q1) + mn.y, h2 = float(q2) + mn.z, h3 = float(q3) + mn.w;
+    bYhat.d[pix * 80u + fc4] = vec4(h0, h1, h2, h3);
+
+    uint yq01 = (uint(q0) & 0xFFFFu) | ((uint(q1) & 0xFFFFu) << 16);
+    uint yq23 = (uint(q2) & 0xFFFFu) | ((uint(q3) & 0xFFFFu) << 16);
+    uint si = scale_lookup(sc.x) | (scale_lookup(sc.y) << 8) |
+              (scale_lookup(sc.z) << 16) | (scale_lookup(sc.w) << 24);
+    uint outIdx4 = (pc.outOff >> 2) + idx4;
+    bOutYq.d[outIdx4]   = uvec2(yq01, yq23);
+    bOutSidx.d[outIdx4] = si;
+}
+
+#elif defined(K_GATHER_STEP_SIDX)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BCtx     { vec4  d[]; } bCtx;
+layout(std430, set = 0, binding = 1) readonly  buffer BTbl     { float d[]; } bTbl;
+layout(std430, set = 0, binding = 2) writeonly buffer BOutSidx { uint  d[]; } bOutSidx;
+layout(push_constant) uniform PC { uint H, W, mode, step; } pc;
+
+uint scale_lookup(float s) {
+    if (s <= bTbl.d[0])  return 0u;
+    if (s >  bTbl.d[58]) return 59u;
+    int lo = 0, hi = 59;
+    for (int it = 0; it < 6; ++it) {
+        int mid = (lo + hi) >> 1;
+        if (s > bTbl.d[mid]) lo = mid + 1;
+        else hi = mid;
+    }
+    return uint(lo);
+}
+
+void main() {
+    uint activeC4 = (pc.mode == 0u) ? 40u : ((pc.mode == 1u) ? 20u : 10u);
+    uint total4 = pc.H * pc.W * activeC4;
+    uint idx4 = gl_GlobalInvocationID.x;
+    if (idx4 >= total4) return;
+    uint ch4 = idx4 % activeC4, pix = idx4 / activeC4;
+    uint py = pix / pc.W, px = pix % pc.W;
+    uint fc4 = step_full_ch4(py, px, ch4, pc.mode, pc.step);
+    vec4 sc = bCtx.d[pix * 160u + fc4];
+    uint si = scale_lookup(sc.x) | (scale_lookup(sc.y) << 8) |
+              (scale_lookup(sc.z) << 16) | (scale_lookup(sc.w) << 24);
+    bOutSidx.d[idx4] = si;
+}
+
+#elif defined(K_SCATTER_YQ_ADD_MN)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly  buffer BInYq { uvec2 d[]; } bInYq;
+layout(std430, set = 0, binding = 1) readonly  buffer BCtx  { vec4  d[]; } bCtx;
+layout(std430, set = 0, binding = 2) writeonly buffer BYhat { vec4  d[]; } bYhat;
+layout(push_constant) uniform PC { uint H, W, mode, step; } pc;
+
+void main() {
+    uint activeC4 = (pc.mode == 0u) ? 40u : ((pc.mode == 1u) ? 20u : 10u);
+    uint total4 = pc.H * pc.W * activeC4;
+    uint idx4 = gl_GlobalInvocationID.x;
+    if (idx4 >= total4) return;
+    uint ch4 = idx4 % activeC4, pix = idx4 / activeC4;
+    uint py = pix / pc.W, px = pix % pc.W;
+    uint fc4 = step_full_ch4(py, px, ch4, pc.mode, pc.step);
+
+    uvec2 raw = bInYq.d[idx4];
+    int q0 = int(raw.x << 16) >> 16;
+    int q1 = int(raw.x) >> 16;
+    int q2 = int(raw.y << 16) >> 16;
+    int q3 = int(raw.y) >> 16;
+    vec4 mn = bCtx.d[pix * 160u + 80u + fc4];
+    precise float h0 = float(q0) + mn.x, h1 = float(q1) + mn.y, h2 = float(q2) + mn.z, h3 = float(q3) + mn.w;
+    bYhat.d[pix * 80u + fc4] = vec4(h0, h1, h2, h3);
+}
+
+#elif defined(K_ZERO_U4)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) writeonly buffer BOut { uvec4 d[]; } bOut;
+layout(push_constant) uniform PC { uint num_u4; } pc;
+
+void main() {
+    if (gl_GlobalInvocationID.x < pc.num_u4) bOut.d[gl_GlobalInvocationID.x] = uvec4(0u);
+}
+
+#endif

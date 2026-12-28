@@ -15,10 +15,12 @@ $binDir   = Join-Path $buildDir "bin"
 
 New-Item -ItemType Directory -Force -Path $objDir, $binDir | Out-Null
 
-# 1. Compile HLSL SM 6.4 compute shaders -> embedded DXIL header
-Write-Host "=== [1/6] Compiling HLSL SM 6.4 shaders ===" -ForegroundColor Cyan
+# 1. Compile HLSL SM 6.4 & Vulkan 1.3 CoopMatrix compute shaders -> embedded headers
+Write-Host "=== [1/6] Compiling HLSL SM 6.4 & Vulkan 1.3 SPIR-V shaders ===" -ForegroundColor Cyan
 & powershell -ExecutionPolicy Bypass -File (Join-Path $native "core\shaders\compile_shaders.ps1")
-if ($LASTEXITCODE -ne 0) { throw "Shader compilation failed." }
+if ($LASTEXITCODE -ne 0) { throw "HLSL shader compilation failed." }
+& powershell -ExecutionPolicy Bypass -File (Join-Path $native "core\shaders\vulkan\compile_spv.ps1")
+if ($LASTEXITCODE -ne 0) { throw "Vulkan SPIR-V shader compilation failed." }
 
 # Locate VS 2022 vcvars64.bat
 $vcvars = @(
@@ -41,15 +43,15 @@ $cflags      = "/nologo /O2 /Oi /EHsc /std:c++20 /MD /DNDEBUG $inc"
 $cflagsAvx2  = "$cflags /arch:AVX2"
 $cflagsAvx5  = "$cflags /arch:AVX512"
 
-# 2. Build hpcm_core.dll (Zero-bloat CUDA PTX + Universal D3D12 SM6.4 + 5-tier AVX-512/VNNI/AVX2/SSSE3/SSE2 CPU)
+# 2. Build hpcm_core.dll (Zero-bloat CUDA PTX + Vulkan XMX/WMMA + D3D12 SM6.4 + 5-tier CPU)
 Invoke-MSVC "[2/6] Building hpcm_core.dll" (
     "cl $cflags /DHPCM_CORE_EXPORTS /c " +
-    "`"$native\core\hpcm_model.cpp`" `"$native\core\hpcm_codec.cpp`" `"$native\core\hpcm_gpu_cuda.cpp`" `"$native\core\hpcm_gpu_d3d12.cpp`" `"$native\core\hpcm_cpu_sse.cpp`" " +
+    "`"$native\core\hpcm_model.cpp`" `"$native\core\hpcm_codec.cpp`" `"$native\core\hpcm_gpu_cuda.cpp`" `"$native\core\hpcm_gpu_vulkan.cpp`" `"$native\core\hpcm_gpu_d3d12.cpp`" `"$native\core\hpcm_cpu_sse.cpp`" " +
     "/Fo:`"$objDir\\`" && " +
     "cl $cflagsAvx2 /DHPCM_CORE_EXPORTS /c `"$native\core\hpcm_cpu.cpp`" `"$native\core\hpcm_cpu_vnni.cpp`" /Fo:`"$objDir\\`" && " +
     "cl $cflagsAvx5 /DHPCM_CORE_EXPORTS /c `"$native\core\hpcm_cpu_avx512.cpp`" /Fo:`"$objDir\\`" && " +
     "link /nologo /DLL /OUT:`"$binDir\hpcm_core.dll`" /IMPLIB:`"$binDir\hpcm_core.lib`" " +
-    "`"$objDir\hpcm_model.obj`" `"$objDir\hpcm_codec.obj`" `"$objDir\hpcm_gpu_cuda.obj`" `"$objDir\hpcm_gpu_d3d12.obj`" " +
+    "`"$objDir\hpcm_model.obj`" `"$objDir\hpcm_codec.obj`" `"$objDir\hpcm_gpu_cuda.obj`" `"$objDir\hpcm_gpu_vulkan.obj`" `"$objDir\hpcm_gpu_d3d12.obj`" " +
     "`"$objDir\hpcm_cpu_sse.obj`" `"$objDir\hpcm_cpu.obj`" `"$objDir\hpcm_cpu_vnni.obj`" `"$objDir\hpcm_cpu_avx512.obj`" " +
     "ole32.lib oleaut32.lib windowscodecs.lib d3d12.lib dxgi.lib"
 )

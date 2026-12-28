@@ -59,7 +59,8 @@ public:
 
     int32_t num_threads() const { return n_threads_; }
 
-    // Calls fn(tid, start, end) across [0, total)
+    // Hybrid P+E core lock-free dynamic work-stealing parallel_for:
+    // Fast P-cores automatically steal remaining chunks while slower E-cores finish theirs (huge win on Core Ultra / 12th-15th Gen / Strix Point!)
     template <typename Fn>
     void parallel_for(int32_t total, const Fn& fn) {
         if (total <= 0) return;
@@ -68,9 +69,11 @@ public:
             return;
         }
         int32_t active = std::min(n_threads_, total);
-        // Type-erased lightweight invocation pointer (zero heap allocation!)
+        // Align grain to 16 when total is large so L2 strips don't fragment, while keeping ~6 chunks/thread for load balance!
+        int32_t grain = (total >= active * 64)
+            ? std::max(16, ((total / (active * 6) + 15) & ~15))
+            : std::max(1, total / (active * 4));
         struct CallCtx {
-            const Fn* fn;
             static void invoke(const void* p, int32_t tid, int32_t s, int32_t e) {
                 (*static_cast<const Fn*>(p))(tid, s, e);
             }
@@ -78,7 +81,9 @@ public:
         call_ptr_ = &fn;
         call_fn_  = &CallCtx::invoke;
         total_    = total;
+        grain_    = grain;
         active_   = active;
+        next_item_.store(0, std::memory_order_relaxed);
         remaining_.store(active - 1, std::memory_order_release);
         gen_.fetch_add(1, std::memory_order_release);
         if (sleeping_.load(std::memory_order_acquire) > 0) {
@@ -86,10 +91,12 @@ public:
             cv_.notify_all();
         }
 
-        // Main thread executes chunk 0
-        int32_t chunk = (total + active - 1) / active;
-        int32_t e0 = std::min(total, chunk);
-        fn(0, 0, e0);
+        // Main thread participates in lock-free dynamic chunk stealing
+        for (;;) {
+            int32_t s = next_item_.fetch_add(grain, std::memory_order_relaxed);
+            if (s >= total) break;
+            fn(0, s, std::min(total, s + grain));
+        }
 
         int spins = 0;
         while (remaining_.load(std::memory_order_acquire) > 0) {
@@ -124,10 +131,13 @@ private:
             if (stop_) return;
             seen = g;
             if (tid < active_) {
-                int32_t chunk = (total_ + active_ - 1) / active_;
-                int32_t s = tid * chunk;
-                int32_t e = std::min(total_, s + chunk);
-                if (s < e) call_fn_(call_ptr_, tid, s, e);
+                int32_t tot = total_;
+                int32_t gr  = grain_;
+                for (;;) {
+                    int32_t s = next_item_.fetch_add(gr, std::memory_order_relaxed);
+                    if (s >= tot) break;
+                    call_fn_(call_ptr_, tid, s, std::min(tot, s + gr));
+                }
                 remaining_.fetch_sub(1, std::memory_order_release);
             }
         }
@@ -139,11 +149,13 @@ private:
     std::condition_variable cv_;
     bool stop_ = false;
     alignas(64) std::atomic<uint64_t> gen_{0};
+    alignas(64) std::atomic<int32_t> next_item_{0};
     alignas(64) std::atomic<int32_t> remaining_{0};
     alignas(64) std::atomic<int32_t> sleeping_{0};
     const void* call_ptr_ = nullptr;
     void (*call_fn_)(const void*, int32_t, int32_t, int32_t) = nullptr;
     int32_t total_ = 0;
+    int32_t grain_ = 1;
     int32_t active_ = 1;
 };
 

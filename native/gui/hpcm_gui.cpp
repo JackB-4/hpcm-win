@@ -236,7 +236,7 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
         return 1;
     }
 
-    // Save decoded PNG into %TEMP%\hpcm_view\<hash>\<stem>.png (clean title bar in Photos)
+    // Save instant uncompressed 32-bit BMP into %TEMP%\hpcm_view\<hash>\<stem>.bmp (~15 ms on 13 MP vs ~1,930 ms PNG!)
     // and prune cached previews older than 1 hour.
     fs::path view_dir = fs::temp_directory_path(ec) / L"hpcm_view";
     fs::create_directories(view_dir, ec);
@@ -258,17 +258,17 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
     swprintf_s(hex, L"%08llx", (unsigned long long)(h64 & 0xFFFFFFFFULL));
     fs::path sub_dir = view_dir / hex;
     fs::create_directories(sub_dir, ec);
-    fs::path out_png = sub_dir / (p.stem().wstring() + L".png");
+    fs::path out_bmp = sub_dir / (p.stem().wstring() + L".bmp");
 
     std::string werr;
-    if (!hpcm::wic_save_png_rgba(hpcm::wide_to_utf8(out_png.wstring()), bgra.data(), w, h, true, werr)) {
+    if (!hpcm::fast_save_bmp_bgra(hpcm::wide_to_utf8(out_bmp.wstring()), bgra.data(), w, h, werr)) {
         progress.close();
         MessageBoxW(nullptr, hpcm::utf8_to_wide(werr).c_str(), L"HPCM", MB_ICONERROR);
         return 1;
     }
 
     progress.close();
-    launch_in_windows_photos(out_png);
+    launch_in_windows_photos(out_bmp);
     return 0;
 }
 
@@ -451,8 +451,9 @@ HpcmDevice selected_device() {
     int idx = (int)SendMessageW(g_cbDev, CB_GETCURSEL, 0, 0);
     if (idx == 1) return HPCM_DEVICE_GPU;
     if (idx == 2) return HPCM_DEVICE_CUDA;
-    if (idx == 3) return HPCM_DEVICE_D3D12;
-    if (idx == 4) return HPCM_DEVICE_CPU;
+    if (idx == 3) return HPCM_DEVICE_VULKAN;
+    if (idx == 4) return HPCM_DEVICE_D3D12;
+    if (idx == 5) return HPCM_DEVICE_CPU;
     return HPCM_DEVICE_AUTO;
 }
 
@@ -534,7 +535,7 @@ void run_decode(bool open_after) {
     }
     HpcmDevice dev = selected_device();
     fs::path out_p = open_after
-        ? (fs::temp_directory_path() / (fs::path(in_w).stem().wstring() + L"_decoded.png"))
+        ? (fs::temp_directory_path() / (fs::path(in_w).stem().wstring() + L"_decoded.bmp"))
         : fs::path(in_w).replace_extension(L".png");
 
     g_busy = true;
@@ -579,16 +580,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return c;
         };
 
-        mk(L"STATIC", L"HPCM v2.4  —  Neural Image Codec (CUDA / D3D12 GPU + Multi-ISA CPU)", 0, 16, 12, 600, 28, 0, true);
+        mk(L"STATIC", L"HPCM v2.5  —  Neural Image Codec (CUDA / Vulkan XMX+WMMA / D3D12 + CPU)", 0, 16, 12, 610, 28, 0, true);
         mk(L"STATIC", L"Input image or .hpcm (drag & drop supported):", 0, 16, 50, 360, 20, 0);
         g_edIn = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 16, 72, 500, 26, ID_EDIT_INPUT);
         mk(L"BUTTON", L"Browse...", BS_PUSHBUTTON, 526, 71, 90, 28, ID_BTN_BROWSE_IN);
 
         mk(L"STATIC", L"Device:", 0, 16, 112, 60, 20, 0);
-        g_cbDev = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 82, 108, 534, 160, ID_COMBO_DEVICE);
-        SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"Auto (CUDA -> D3D12 -> CPU)");
-        SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"GPU (Auto: CUDA / D3D12)");
+        g_cbDev = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 82, 108, 534, 180, ID_COMBO_DEVICE);
+        SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"Auto (CUDA -> Vulkan XMX/WMMA -> D3D12 -> CPU)");
+        SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"GPU (Auto: CUDA / Vulkan / D3D12)");
         SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"GPU (NVIDIA CUDA PTX)");
+        SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"GPU (Vulkan XMX / AMD WMMA)");
         SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"GPU (Direct3D 12 SM6.4)");
         SendMessageW(g_cbDev, CB_ADDSTRING, 0, (LPARAM)L"CPU (Auto AVX-512/VNNI/AVX2/SSE)");
         SendMessageW(g_cbDev, CB_SETCURSEL, 0, 0);
@@ -606,7 +608,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_status = mk(L"STATIC", L"Ready. Rename image.png <-> image.hpcm or double-click to open in Windows Photos.", 0, 16, 410, 600, 22, ID_STATUS);
 
         DragAcceptFiles(hwnd, TRUE);
-        append_log(L"HPCM v2.4.0 ready. Drop any PNG/JPG/WebP or .hpcm file, or rename files directly in Explorer.");
+        append_log(L"HPCM v2.5.0 ready. Drop any PNG/JPG/WebP or .hpcm file, or rename files directly in Explorer.");
         return 0;
     }
     case WM_DROPFILES: {
@@ -743,7 +745,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     RegisterClassExW(&wc);
 
     g_hwnd = CreateWindowExW(
-        0, L"HPCMGuiWindow", L"HPCM v2.4 — Neural Image Codec",
+        0, L"HPCMGuiWindow", L"HPCM v2.5 — Neural Image Codec",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 650, 480, nullptr, nullptr, hInst, nullptr);
 

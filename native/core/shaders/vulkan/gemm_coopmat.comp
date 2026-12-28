@@ -1,0 +1,253 @@
+#version 450
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// Hyper-Optimized Cooperative Matrix INT8 GEMM (Standard SSBO + VK_KHR_push_descriptor, zero BDA!)
+//   - 128-bit uvec4 shared memory, fully unrolled, zero bank conflicts, full L1+L3 cache speed!
+//   - COOP_M, COOP_N, COOP_K : 8x16x32 (Intel XMX), 16x16x16 (AMD WMMA), 16x16x32 (NVIDIA)
+//   - TILE_M, TILE_N         : 64x64, 64x128, 128x128
+#ifndef COOP_M
+#define COOP_M 8
+#endif
+#ifndef COOP_N
+#define COOP_N 16
+#endif
+#ifndef COOP_K
+#define COOP_K 32
+#endif
+#ifndef TILE_M
+#define TILE_M 64
+#endif
+#ifndef TILE_N
+#define TILE_N 64
+#endif
+#ifndef WARPS_M
+#define WARPS_M 2
+#endif
+#ifndef WARPS_N
+#define WARPS_N 4
+#endif
+#ifndef SG_SIZE
+#define SG_SIZE 16
+#endif
+
+#define TILE_K       64
+#define S_STRIDE4    5
+#define NUM_WARPS    (WARPS_M * WARPS_N)
+#define NUM_THREADS  (NUM_WARPS * SG_SIZE)
+#define SUB_M        ((TILE_M / WARPS_M) / COOP_M)
+#define SUB_N        ((TILE_N / WARPS_N) / COOP_N)
+#define K_STEPS      (TILE_K / COOP_K)
+#define A_OFF4       0u
+#define B_OFF4       uint(TILE_M * S_STRIDE4)
+#define SMEM_UVEC4   ((TILE_M + TILE_N) * S_STRIDE4)
+#define ROWS_PER_LD  (NUM_THREADS / 4)
+#define A_LOADS      (TILE_M / ROWS_PER_LD)
+#define B_LOADS      (TILE_N / ROWS_PER_LD)
+#define COOP_N4      (COOP_N / 4)
+#define FRAG_UVEC4   (COOP_M * COOP_N4)
+
+layout(local_size_x = NUM_THREADS, local_size_y = 1, local_size_z = 1) in;
+
+// Standard StorageBuffer SSBOs via VK_KHR_push_descriptor with `nonprivate` (SPIR-V NonPrivatePointer):
+// full L1+L3 write-back cache speed during dispatch + hardware-coherent across vkCmdPipelineBarrier!
+layout(std430, set = 0, binding = 0) readonly  buffer BufA     { nonprivate uvec4 d[]; } A;
+layout(std430, set = 0, binding = 1) readonly  buffer BufB     { nonprivate uvec4 d[]; } B;
+layout(std430, set = 0, binding = 2) readonly  buffer BufASc   { nonprivate float d[]; } ASc;
+layout(std430, set = 0, binding = 3) readonly  buffer BufAMn   { nonprivate float d[]; } AMn;
+layout(std430, set = 0, binding = 4) readonly  buffer BufBSc   { nonprivate vec4  d[]; } BSc;
+layout(std430, set = 0, binding = 5) readonly  buffer BufBSumS { nonprivate vec4  d[]; } BSumS;
+layout(std430, set = 0, binding = 6) readonly  buffer BufBias  { nonprivate vec4  d[]; } Bias;
+layout(std430, set = 0, binding = 7) readonly  buffer BufRes   { nonprivate uvec2 d[]; } Res;
+layout(std430, set = 0, binding = 8) readonly  buffer BufAdapt { nonprivate vec4  d[]; } Adapt;
+layout(std430, set = 0, binding = 9) writeonly buffer BufOut   { nonprivate uvec2 d[]; } Out;
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K4;            // K / 4
+    uint flags;         // bit0: LReLU(0.01), bit1: +Res, bit2: *Adapt, bit3: FP16 out/res
+    uint outStride;
+    uint outOffset;
+} pc;
+
+shared uvec4 sMem4[SMEM_UVEC4];
+shared uvec4 sC4[NUM_WARPS * FRAG_UVEC4];
+
+void main() {
+    uint rowBase = gl_WorkGroupID.y * uint(TILE_M);
+    uint colBase = gl_WorkGroupID.x * uint(TILE_N);
+    uint tid     = gl_LocalInvocationIndex;
+
+    uint sgId      = gl_SubgroupID;
+    uint sgLane    = gl_SubgroupInvocationID;
+    uint warpM     = sgId / uint(WARPS_N);
+    uint warpN     = sgId % uint(WARPS_N);
+    uint sgRowBase = warpM * uint(SUB_M * COOP_M);
+    uint sgColBase = warpN * uint(SUB_N * COOP_N);
+
+    coopmat<int32_t, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> acc[SUB_M][SUB_N];
+    [[unroll]] for (uint wm = 0u; wm < uint(SUB_M); ++wm) {
+        [[unroll]] for (uint wn = 0u; wn < uint(SUB_N); ++wn) {
+            acc[wm][wn] = coopmat<int32_t, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0);
+        }
+    }
+
+    uint ldR = tid >> 2;
+    uint ldC = tid & 3u;
+    uint K16 = pc.K4 >> 2;
+    uint numTiles = (pc.K4 + 15u) >> 4;
+
+    uint aRowOff[A_LOADS];
+    bool aValid[A_LOADS];
+    uint aSmDst[A_LOADS];
+    [[unroll]] for (uint l = 0u; l < uint(A_LOADS); ++l) {
+        uint r = ldR + l * uint(ROWS_PER_LD);
+        uint gr = rowBase + r;
+        aValid[l]  = (gr < pc.M);
+        aRowOff[l] = gr * K16 + ldC;
+        aSmDst[l]  = A_OFF4 + r * uint(S_STRIDE4) + ldC;
+    }
+    uint bRowOff[B_LOADS];
+    bool bValid[B_LOADS];
+    uint bSmDst[B_LOADS];
+    [[unroll]] for (uint l = 0u; l < uint(B_LOADS); ++l) {
+        uint r = ldR + l * uint(ROWS_PER_LD);
+        uint gc = colBase + r;
+        bValid[l]  = (gc < pc.N);
+        bRowOff[l] = gc * K16 + ldC;
+        bSmDst[l]  = B_OFF4 + r * uint(S_STRIDE4) + ldC;
+    }
+
+    uvec4 pA[A_LOADS];
+    uvec4 pB[B_LOADS];
+    if (numTiles > 0u) {
+        bool kOk = (ldC < K16);
+        [[unroll]] for (uint l = 0u; l < uint(A_LOADS); ++l) {
+            pA[l] = (aValid[l] && kOk) ? A.d[aRowOff[l]] : uvec4(0u);
+        }
+        [[unroll]] for (uint l = 0u; l < uint(B_LOADS); ++l) {
+            pB[l] = (bValid[l] && kOk) ? B.d[bRowOff[l]] : uvec4(0u);
+        }
+    }
+
+    for (uint kt = 0u; kt < numTiles; ++kt) {
+        [[unroll]] for (uint l = 0u; l < uint(A_LOADS); ++l) {
+            sMem4[aSmDst[l]] = pA[l];
+        }
+        [[unroll]] for (uint l = 0u; l < uint(B_LOADS); ++l) {
+            sMem4[bSmDst[l]] = pB[l];
+        }
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+        if (kt + 1u < numTiles) {
+            uint nextK = (kt + 1u) * 4u;
+            bool kOk = (nextK + ldC < K16);
+            [[unroll]] for (uint l = 0u; l < uint(A_LOADS); ++l) {
+                pA[l] = (aValid[l] && kOk) ? A.d[aRowOff[l] + nextK] : uvec4(0u);
+            }
+            [[unroll]] for (uint l = 0u; l < uint(B_LOADS); ++l) {
+                pB[l] = (bValid[l] && kOk) ? B.d[bRowOff[l] + nextK] : uvec4(0u);
+            }
+        }
+
+        [[unroll]] for (uint ks = 0u; ks < uint(K_STEPS); ++ks) {
+            uint kOff4 = ks * uint(COOP_K / 16);
+            coopmat<int8_t, gl_ScopeSubgroup, COOP_M, COOP_K, gl_MatrixUseA> mA[SUB_M];
+            [[unroll]] for (uint wm = 0u; wm < uint(SUB_M); ++wm) {
+                uint rOff4 = A_OFF4 + (sgRowBase + wm * uint(COOP_M)) * uint(S_STRIDE4) + kOff4;
+                coopMatLoad(mA[wm], sMem4, rOff4, S_STRIDE4, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint wn = 0u; wn < uint(SUB_N); ++wn) {
+                coopmat<int8_t, gl_ScopeSubgroup, COOP_K, COOP_N, gl_MatrixUseB> mB;
+                uint cOff4 = B_OFF4 + (sgColBase + wn * uint(COOP_N)) * uint(S_STRIDE4) + kOff4;
+                coopMatLoad(mB, sMem4, cOff4, S_STRIDE4, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint wm = 0u; wm < uint(SUB_M); ++wm) {
+                    acc[wm][wn] = coopMatMulAdd(mA[wm], mB, acc[wm][wn]);
+                }
+            }
+        }
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    }
+
+    uint stride4  = ((pc.outStride > 0u) ? pc.outStride : pc.N) >> 2;
+    uint outOff4  = pc.outOffset >> 2;
+    uint sgCBase4 = sgId * uint(FRAG_UVEC4);
+
+    [[unroll]] for (uint wm = 0u; wm < uint(SUB_M); ++wm) {
+        uint fragR = rowBase + sgRowBase + wm * uint(COOP_M);
+        [[unroll]] for (uint wn = 0u; wn < uint(SUB_N); ++wn) {
+            uint fragC = colBase + sgColBase + wn * uint(COOP_N);
+            coopMatStore(acc[wm][wn], sC4, sgCBase4, COOP_N4, gl_CooperativeMatrixLayoutRowMajor);
+            controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+            [[unroll]] for (uint q = sgLane; q < uint(FRAG_UVEC4); q += uint(SG_SIZE)) {
+                uint lr  = q / uint(COOP_N4);
+                uint lc4 = q % uint(COOP_N4);
+                uint gr  = fragR + lr;
+                uint gc  = fragC + (lc4 << 2);
+                if (gr < pc.M && gc + 3u < pc.N) {
+                    uvec4 raw = sC4[sgCBase4 + q];
+                    int i0 = int(raw.x), i1 = int(raw.y), i2 = int(raw.z), i3 = int(raw.w);
+                    precise float aSc = ASc.d[gr];
+                    precise float aMn = AMn.d[gr];
+                    uint c4 = gc >> 2;
+                    vec4 bSc = BSc.d[c4];
+                    vec4 bSm = BSumS.d[c4];
+                    vec4 bi  = Bias.d[c4];
+
+                    precise float t00 = float(i0) * aSc; precise float t01 = t00 * bSc.x;
+                    precise float t02 = aMn * bSm.x;     precise float t03 = t01 + t02; precise float v0 = t03 + bi.x;
+                    precise float t10 = float(i1) * aSc; precise float t11 = t10 * bSc.y;
+                    precise float t12 = aMn * bSm.y;     precise float t13 = t11 + t12; precise float v1 = t13 + bi.y;
+                    precise float t20 = float(i2) * aSc; precise float t21 = t20 * bSc.z;
+                    precise float t22 = aMn * bSm.z;     precise float t23 = t21 + t22; precise float v2 = t23 + bi.z;
+                    precise float t30 = float(i3) * aSc; precise float t31 = t30 * bSc.w;
+                    precise float t32 = aMn * bSm.w;     precise float t33 = t31 + t32; precise float v3 = t33 + bi.w;
+
+                    if ((pc.flags & 1u) != 0u) {
+                        if (v0 < 0.0f) v0 = v0 * 0.01f;
+                        if (v1 < 0.0f) v1 = v1 * 0.01f;
+                        if (v2 < 0.0f) v2 = v2 * 0.01f;
+                        if (v3 < 0.0f) v3 = v3 * 0.01f;
+                    }
+                    uint oi4 = gr * stride4 + outOff4 + c4;
+                    if ((pc.flags & 8u) != 0u) {
+                        if ((pc.flags & 2u) != 0u) {
+                            uvec2 rh = Res.d[oi4];
+                            vec2 r01 = unpackHalf2x16(rh.x);
+                            vec2 r23 = unpackHalf2x16(rh.y);
+                            v0 = v0 + r01.x; v1 = v1 + r01.y; v2 = v2 + r23.x; v3 = v3 + r23.y;
+                        }
+                        if ((pc.flags & 4u) != 0u) {
+                            vec4 adp = Adapt.d[c4];
+                            v0 = v0 * adp.x; v1 = v1 * adp.y; v2 = v2 * adp.z; v3 = v3 * adp.w;
+                        }
+                        Out.d[oi4] = uvec2(packHalf2x16(vec2(v0, v1)), packHalf2x16(vec2(v2, v3)));
+                    } else {
+                        if ((pc.flags & 2u) != 0u) {
+                            uvec2 r0 = Res.d[oi4 * 2u];
+                            uvec2 r1 = Res.d[oi4 * 2u + 1u];
+                            v0 = v0 + uintBitsToFloat(r0.x);
+                            v1 = v1 + uintBitsToFloat(r0.y);
+                            v2 = v2 + uintBitsToFloat(r1.x);
+                            v3 = v3 + uintBitsToFloat(r1.y);
+                        }
+                        if ((pc.flags & 4u) != 0u) {
+                            vec4 adp = Adapt.d[c4];
+                            v0 = v0 * adp.x; v1 = v1 * adp.y; v2 = v2 * adp.z; v3 = v3 * adp.w;
+                        }
+                        Out.d[oi4 * 2u]      = uvec2(floatBitsToUint(v0), floatBitsToUint(v1));
+                        Out.d[oi4 * 2u + 1u] = uvec2(floatBitsToUint(v2), floatBitsToUint(v3));
+                    }
+                }
+            }
+            controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        }
+    }
+}

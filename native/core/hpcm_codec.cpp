@@ -90,8 +90,10 @@ HPCM_API HpcmContext* hpcm_create(const char* model_hpcmq_path, HpcmDevice devic
     auto ctx = std::make_unique<HpcmContext>();
     std::string err;
 
-    bool try_cuda  = (device == HPCM_DEVICE_AUTO || device == HPCM_DEVICE_GPU || device == HPCM_DEVICE_CUDA);
-    bool try_d3d12 = (device == HPCM_DEVICE_AUTO || device == HPCM_DEVICE_GPU || device == HPCM_DEVICE_D3D12);
+    bool try_cuda   = (device == HPCM_DEVICE_AUTO || device == HPCM_DEVICE_GPU || device == HPCM_DEVICE_CUDA);
+    bool try_vulkan = (device == HPCM_DEVICE_AUTO || device == HPCM_DEVICE_GPU || device == HPCM_DEVICE_VULKAN);
+    bool try_d3d12  = (device == HPCM_DEVICE_AUTO || device == HPCM_DEVICE_GPU || device == HPCM_DEVICE_D3D12);
+    if (device != HPCM_DEVICE_VULKAN && std::getenv("HPCM_DISABLE_VULKAN")) try_vulkan = false;
     bool need_cpu_pack = (device == HPCM_DEVICE_CPU);
 
     // Load model (skip CPU packing if GPU succeeds to save ~85 MB RAM & ~15 ms startup!)
@@ -108,6 +110,19 @@ HPCM_API HpcmContext* hpcm_create(const char* model_hpcmq_path, HpcmDevice devic
             gpu_err = "CUDA: " + cu_err;
             if (device == HPCM_DEVICE_CUDA) {
                 set_err("CUDA backend failed: " + cu_err);
+                return nullptr;
+            }
+        }
+    }
+
+    if (!ctx->backend && try_vulkan) {
+        std::string vk_err;
+        ctx->backend = hpcm::create_gpu_vulkan_backend(ctx->model, vk_err);
+        if (!ctx->backend) {
+            if (!gpu_err.empty()) gpu_err += "; ";
+            gpu_err += "Vulkan: " + vk_err;
+            if (device == HPCM_DEVICE_VULKAN) {
+                set_err("Vulkan backend failed: " + vk_err);
                 return nullptr;
             }
         }
