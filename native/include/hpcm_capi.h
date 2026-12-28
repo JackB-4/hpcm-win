@@ -56,9 +56,13 @@ typedef struct HpcmFileInfo {
     char     model_name[48];
 } HpcmFileInfo;
 
-// Optional progress callback: pct in [0, 100], cap_pct in [pct, 100] (soft ceiling for smooth UI easing),
-// stage is a short ASCII status string. Return 0 to continue, non-zero to request cancellation.
-typedef int32_t (*HpcmProgressFn)(int32_t pct, int32_t cap_pct, const char* stage, void* user_data);
+// Optional progress callback:
+//   permille in [0, 1000] (tenths of a percent, FLOP-weighted; 0 = setup/loading, 1..1000 = compute),
+//   cap_permille in [permille, 1000] (soft ceiling for current stage).
+//   Special values: permille == -1 && cap_permille == -1 means lightweight cancel-poll only (no UI update).
+//   stage is a short ASCII status string (or "@DEV:<name>" / "@DIM:<W>x<H>" metadata tags).
+// Return 0 to continue, non-zero to request immediate cancellation.
+typedef int32_t (*HpcmProgressFn)(int32_t permille, int32_t cap_permille, const char* stage, void* user_data);
 
 // Create a codec context loaded from a .hpcmq quantized model file.
 // Returns NULL on failure (call hpcm_last_error()).

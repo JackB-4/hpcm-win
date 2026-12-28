@@ -279,6 +279,16 @@ HPCM_API int32_t hpcm_encode_rgb(
     std::lock_guard<std::mutex> lk(ctx->mtx);
 
     auto t0 = std::chrono::high_resolution_clock::now();
+    if (ctx->backend->has_progress_cb()) {
+        std::string dev_tag = "@DEV:" + ctx->device_name;
+        char dim_tag[64];
+        std::snprintf(dim_tag, sizeof(dim_tag), "@DIM:%ux%u", width, height);
+        if (!ctx->backend->notify_progress(0, 0, dev_tag.c_str()) ||
+            !ctx->backend->notify_progress(0, 0, dim_tag)) {
+            set_err("Cancelled by user");
+            return -99;
+        }
+    }
     hpcm::EncodedStreams streams;
     std::string err;
     if (!ctx->backend->encode(rgb, width, height, stride_bytes, streams, err)) {
@@ -288,6 +298,10 @@ HPCM_API int32_t hpcm_encode_rgb(
 
     std::vector<uint8_t> thumb;
     if (embed_thumb_max_dim > 0) {
+        if (!ctx->backend->notify_progress(980, 995, "Building preview thumbnail...")) {
+            set_err("Cancelled by user");
+            return -99;
+        }
         hpcm::wic_encode_jpeg_thumb(rgb, width, height, stride_bytes, (uint32_t)embed_thumb_max_dim, thumb);
     }
 
@@ -372,6 +386,16 @@ HPCM_API int32_t hpcm_decode_memory(
 
     std::lock_guard<std::mutex> lk(ctx->mtx);
     auto t0 = std::chrono::high_resolution_clock::now();
+    if (ctx->backend->has_progress_cb()) {
+        std::string dev_tag = "@DEV:" + ctx->device_name;
+        char dim_tag[64];
+        std::snprintf(dim_tag, sizeof(dim_tag), "@DIM:%ux%u", h.orig_w, h.orig_h);
+        if (!ctx->backend->notify_progress(0, 0, dev_tag.c_str()) ||
+            !ctx->backend->notify_progress(0, 0, dim_tag)) {
+            set_err("Cancelled by user");
+            return -99;
+        }
+    }
     std::vector<uint8_t> rgba;
     std::string err;
     if (!ctx->backend->decode(z_ptr, h.z_len, y_ptr, h.y_len, h.orig_w, h.orig_h, h.shape_w, h.shape_h, output_bgra != 0, rgba, err)) {
@@ -446,6 +470,11 @@ HPCM_API int32_t hpcm_decode_file(
     uint32_t w = 0, h = 0;
     int32_t rc = hpcm_decode_memory(ctx, blob.data(), blob.size(), 1, &pix, &w, &h, out_stats);
     if (rc != 0) return rc;
+    if (ctx && ctx->backend && !ctx->backend->notify_progress(980, 998, "Saving image...")) {
+        hpcm_free(pix);
+        set_err("Cancelled by user");
+        return -99;
+    }
     bool ok = hpcm::wic_save_png_rgba(output_png_path, pix, w, h, true, err);
     hpcm_free(pix);
     if (!ok) { set_err(err); return -2; }

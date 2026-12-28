@@ -139,12 +139,16 @@ struct EncodedStreams {
 
 class HpcmBackend {
 public:
-    using ProgressCb = std::function<bool(int32_t pct, int32_t cap_pct, const char* stage)>; // false = cancelled
+    using ProgressCb = std::function<bool(int32_t permille, int32_t cap_permille, const char* stage)>; // false = cancelled
 
     virtual ~HpcmBackend() = default;
     virtual bool is_gpu() const = 0;
     virtual std::string device_name() const = 0;
     void set_progress_cb(ProgressCb cb) { progress_cb_ = std::move(cb); }
+    bool has_progress_cb() const { return static_cast<bool>(progress_cb_); }
+    bool notify_progress(int32_t permille, int32_t cap_permille, const char* stage) const {
+        return progress_cb_ ? progress_cb_(permille, cap_permille, stage) : true;
+    }
     virtual bool encode(const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t stride,
                         EncodedStreams& out, std::string& err) = 0;
     virtual bool decode(const uint8_t* z_data, size_t z_len,
@@ -155,8 +159,12 @@ public:
                         std::vector<uint8_t>& out_rgba, std::string& err) = 0;
 
 protected:
-    bool report_progress(int32_t pct, int32_t cap_pct, const char* stage) const {
-        return progress_cb_ ? progress_cb_(pct, cap_pct, stage) : true;
+    bool report_progress(int32_t permille, int32_t cap_permille, const char* stage) const {
+        return progress_cb_ ? progress_cb_(permille, cap_permille, stage) : true;
+    }
+    // Ultra-fast cancel check (no UI update); returns true if caller requested cancellation
+    bool is_cancelled() const {
+        return progress_cb_ ? !progress_cb_(-1, -1, nullptr) : false;
     }
 
 private:

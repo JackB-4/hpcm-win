@@ -75,7 +75,7 @@ $localZip = ""
 
 if ($LocalBuildDir) {
     $LocalBuildDir = (Resolve-Path $LocalBuildDir).Path
-    $targetTag = "v2.5.1-local"
+    $targetTag = "v2.5.2-local"
     $localZip = Join-Path $LocalBuildDir "hpcm-win-x64.zip"
     if (-not (Test-Path $localZip)) { throw "Local release zip not found: $localZip" }
     Write-Step "Installing from local build: $LocalBuildDir"
@@ -86,7 +86,7 @@ if ($LocalBuildDir) {
     } else {
         "https://api.github.com/repos/$Repo/releases/tags/$Version"
     }
-    $headers = @{ "User-Agent" = "HPCM-Installer/2.5.1"; "Accept" = "application/vnd.github+json" }
+    $headers = @{ "User-Agent" = "HPCM-Installer/2.5.2"; "Accept" = "application/vnd.github+json" }
     $rel = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 30
     $targetTag = [string]$rel.tag_name
     $zipAsset = $rel.assets | Where-Object { $_.name -eq "hpcm-win-x64.zip" } | Select-Object -First 1

@@ -1,7 +1,8 @@
 #pragma once
 // Local Named Pipe + Shared Memory IPC protocol between hpcm_wic.dll / hpcm_gui.exe / hpcm.exe and hpcm_svc.exe.
 // Keeps quantized model weights warm in GPU VRAM / RAM for instant (<100ms) photo browsing,
-// and supports streaming 0-100% stage progress packets back to UI clients!
+// streams FLOP-calibrated 0..1000 permille stage progress packets, and supports sub-millisecond
+// overlapped Cancel via a Win32 cancel_event HANDLE!
 
 #define NOMINMAX
 #include <windows.h>
@@ -20,6 +21,9 @@ static constexpr uint32_t IPC_PROG_MAGIC = 0x50435048u; // "HPCP"
 
 // Optional request flag bit 31: stream IpcProgressPacket frames before IpcRespHeader
 static constexpr uint32_t IPC_FLAG_STREAM_PROGRESS = 0x80000000u;
+
+// Max IPC payload (512 MB handles up to ~170 MP RGB8 photos cleanly through the warm service!)
+static constexpr uint32_t IPC_MAX_PAYLOAD = 512u * 1024u * 1024u;
 
 enum IpcCommand : uint32_t {
     CMD_PING   = 1,
@@ -41,9 +45,9 @@ struct IpcReqHeader {
 
 struct IpcProgressPacket {
     uint32_t magic;       // IPC_PROG_MAGIC
-    int32_t  pct;         // 0..100
-    int32_t  cap_pct;     // pct..100
-    char     stage[52];   // null-terminated ASCII stage label
+    int32_t  pct;         // 0..1000 permille (FLOP-weighted)
+    int32_t  cap_pct;     // pct..1000
+    char     stage[96];   // null-terminated UTF-8 stage label or "@DEV:<name>" / "@DIM:<W>x<H>"
 };
 
 struct IpcRespHeader {
@@ -61,8 +65,87 @@ struct IpcRespHeader {
 #pragma pack(pop)
 
 // Client progress callback: return true to continue, false to cancel (closes pipe immediately)
-using ClientProgressFn = std::function<bool(int32_t pct, int32_t cap_pct, const char* stage)>;
+using ClientProgressFn = std::function<bool(int32_t permille, int32_t cap_permille, const char* stage)>;
 
+inline bool write_exact_ov(HANDLE h, const void* buf, size_t n, HANDLE cancel_ev = nullptr, bool* out_cancelled = nullptr) {
+    const uint8_t* p = (const uint8_t*)buf;
+    HANDLE io_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!io_ev) return false;
+    while (n > 0) {
+        if (cancel_ev && WaitForSingleObject(cancel_ev, 0) == WAIT_OBJECT_0) {
+            if (out_cancelled) *out_cancelled = true;
+            CloseHandle(io_ev);
+            return false;
+        }
+        DWORD chunk = (DWORD)(n > 1048576 ? 1048576 : n);
+        DWORD wr = 0;
+        OVERLAPPED ov = {};
+        ov.hEvent = io_ev;
+        ResetEvent(io_ev);
+        BOOL ok = WriteFile(h, p, chunk, &wr, &ov);
+        if (!ok) {
+            if (GetLastError() != ERROR_IO_PENDING) { CloseHandle(io_ev); return false; }
+            if (cancel_ev) {
+                HANDLE waits[2] = { io_ev, cancel_ev };
+                DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (w != WAIT_OBJECT_0) {
+                    CancelIoEx(h, &ov);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(h, &ov, &dummy, TRUE);
+                    if (out_cancelled) *out_cancelled = true;
+                    CloseHandle(io_ev);
+                    return false;
+                }
+            }
+            if (!GetOverlappedResult(h, &ov, &wr, TRUE)) { CloseHandle(io_ev); return false; }
+        }
+        if (wr == 0) { CloseHandle(io_ev); return false; }
+        p += wr; n -= wr;
+    }
+    CloseHandle(io_ev);
+    return true;
+}
+
+inline bool read_exact_ov(HANDLE h, void* buf, size_t n, HANDLE cancel_ev = nullptr, bool* out_cancelled = nullptr) {
+    uint8_t* p = (uint8_t*)buf;
+    HANDLE io_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!io_ev) return false;
+    while (n > 0) {
+        if (cancel_ev && WaitForSingleObject(cancel_ev, 0) == WAIT_OBJECT_0) {
+            if (out_cancelled) *out_cancelled = true;
+            CloseHandle(io_ev);
+            return false;
+        }
+        DWORD chunk = (DWORD)(n > 1048576 ? 1048576 : n);
+        DWORD rd = 0;
+        OVERLAPPED ov = {};
+        ov.hEvent = io_ev;
+        ResetEvent(io_ev);
+        BOOL ok = ReadFile(h, p, chunk, &rd, &ov);
+        if (!ok) {
+            if (GetLastError() != ERROR_IO_PENDING) { CloseHandle(io_ev); return false; }
+            if (cancel_ev) {
+                HANDLE waits[2] = { io_ev, cancel_ev };
+                DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (w != WAIT_OBJECT_0) {
+                    CancelIoEx(h, &ov);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(h, &ov, &dummy, TRUE);
+                    if (out_cancelled) *out_cancelled = true;
+                    CloseHandle(io_ev);
+                    return false;
+                }
+            }
+            if (!GetOverlappedResult(h, &ov, &rd, TRUE)) { CloseHandle(io_ev); return false; }
+        }
+        if (rd == 0) { CloseHandle(io_ev); return false; }
+        p += rd; n -= rd;
+    }
+    CloseHandle(io_ev);
+    return true;
+}
+
+// Keep synchronous helpers for legacy callers (e.g. hpcm_cli.cpp ping/stop)
 inline bool write_exact(HANDLE h, const void* buf, size_t n) {
     const uint8_t* p = (const uint8_t*)buf;
     while (n > 0) {
@@ -85,15 +168,17 @@ inline bool read_exact(HANDLE h, void* buf, size_t n) {
     return true;
 }
 
-// Read zero or more IpcProgressPacket frames until the final IpcRespHeader arrives
-inline bool read_response_with_progress(HANDLE hPipe, IpcRespHeader& resp, const ClientProgressFn& cb, bool* out_cancelled = nullptr) {
+// Read zero or more IpcProgressPacket frames until the final IpcRespHeader arrives (instant cancel via cancel_ev!)
+inline bool read_response_with_progress(HANDLE hPipe, IpcRespHeader& resp, const ClientProgressFn& cb,
+                                        HANDLE cancel_ev = nullptr, bool* out_cancelled = nullptr) {
     while (true) {
         uint32_t magic = 0;
-        if (!read_exact(hPipe, &magic, sizeof(magic))) return false;
+        if (!read_exact_ov(hPipe, &magic, sizeof(magic), cancel_ev, out_cancelled)) return false;
         if (magic == IPC_PROG_MAGIC) {
             IpcProgressPacket pkt = {};
             pkt.magic = magic;
-            if (!read_exact(hPipe, reinterpret_cast<uint8_t*>(&pkt) + sizeof(magic), sizeof(pkt) - sizeof(magic))) {
+            if (!read_exact_ov(hPipe, reinterpret_cast<uint8_t*>(&pkt) + sizeof(magic),
+                               sizeof(pkt) - sizeof(magic), cancel_ev, out_cancelled)) {
                 return false;
             }
             pkt.stage[sizeof(pkt.stage) - 1] = '\0';
@@ -106,7 +191,8 @@ inline bool read_response_with_progress(HANDLE hPipe, IpcRespHeader& resp, const
         if (magic != IPC_MAGIC) return false;
         resp = {};
         resp.magic = magic;
-        return read_exact(hPipe, reinterpret_cast<uint8_t*>(&resp) + sizeof(magic), sizeof(resp) - sizeof(magic));
+        return read_exact_ov(hPipe, reinterpret_cast<uint8_t*>(&resp) + sizeof(magic),
+                             sizeof(resp) - sizeof(magic), cancel_ev, out_cancelled);
     }
 }
 
@@ -117,7 +203,6 @@ struct AppContainerSecurity {
     bool valid = false;
 
     AppContainerSecurity() {
-        // Grant full pipe/shm access to Authenticated Users (AU) and ALL APPLICATION PACKAGES (AC / Windows 11 Photos sandbox)
         const wchar_t* sddl = L"D:(A;;GA;;;AU)(A;;GA;;;AC)";
         if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
             sa.nLength = sizeof(sa);
@@ -132,10 +217,11 @@ struct AppContainerSecurity {
     SECURITY_ATTRIBUTES* ptr() { return valid ? &sa : nullptr; }
 };
 
-// Open the warm service pipe, waiting briefly if another client just finished a request
-inline HANDLE open_pipe_retry(DWORD wait_ms = 500) {
+// Open the warm service pipe (overlapped for instant cancel!), waiting briefly if another client just finished
+inline HANDLE open_pipe_retry(DWORD wait_ms = 500, HANDLE cancel_ev = nullptr) {
     for (int attempt = 0; attempt < 4; ++attempt) {
-        HANDLE h = CreateFileW(PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (cancel_ev && WaitForSingleObject(cancel_ev, 0) == WAIT_OBJECT_0) return INVALID_HANDLE_VALUE;
+        HANDLE h = CreateFileW(PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
         if (h != INVALID_HANDLE_VALUE) return h;
         if (GetLastError() != ERROR_PIPE_BUSY) return INVALID_HANDLE_VALUE;
         if (!WaitNamedPipeW(PIPE_NAME, wait_ms)) return INVALID_HANDLE_VALUE;
@@ -148,11 +234,16 @@ inline bool client_decode_via_service(
     const uint8_t* hpcm_data, size_t hpcm_size, bool output_bgra,
     std::vector<uint8_t>& out_pixels, uint32_t& out_w, uint32_t& out_h,
     double* out_ms = nullptr, bool* out_gpu = nullptr,
-    const ClientProgressFn& progress_cb = nullptr, bool* out_cancelled = nullptr)
+    const ClientProgressFn& progress_cb = nullptr, bool* out_cancelled = nullptr,
+    HANDLE cancel_ev = nullptr)
 {
     if (out_cancelled) *out_cancelled = false;
-    HANDLE hPipe = open_pipe_retry();
-    if (hPipe == INVALID_HANDLE_VALUE) return false;
+    if (hpcm_size == 0 || hpcm_size > IPC_MAX_PAYLOAD) return false;
+    HANDLE hPipe = open_pipe_retry(500, cancel_ev);
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        if (cancel_ev && WaitForSingleObject(cancel_ev, 0) == WAIT_OBJECT_0 && out_cancelled) *out_cancelled = true;
+        return false;
+    }
 
     IpcReqHeader req = {};
     req.magic = IPC_MAGIC;
@@ -160,13 +251,14 @@ inline bool client_decode_via_service(
     req.flags = (output_bgra ? 1u : 0u) | (progress_cb ? IPC_FLAG_STREAM_PROGRESS : 0u);
     req.payload_len = (uint32_t)hpcm_size;
 
-    if (!write_exact(hPipe, &req, sizeof(req)) || !write_exact(hPipe, hpcm_data, hpcm_size)) {
+    if (!write_exact_ov(hPipe, &req, sizeof(req), cancel_ev, out_cancelled) ||
+        !write_exact_ov(hPipe, hpcm_data, hpcm_size, cancel_ev, out_cancelled)) {
         CloseHandle(hPipe);
         return false;
     }
 
     IpcRespHeader resp = {};
-    if (!read_response_with_progress(hPipe, resp, progress_cb, out_cancelled) || resp.status != 0) {
+    if (!read_response_with_progress(hPipe, resp, progress_cb, cancel_ev, out_cancelled) || resp.status != 0) {
         if (resp.status == -99 && out_cancelled) *out_cancelled = true;
         CloseHandle(hPipe);
         return false;
@@ -188,10 +280,10 @@ inline bool client_decode_via_service(
             CloseHandle(hMap);
         }
         uint8_t ack = 1;
-        write_exact(hPipe, &ack, 1);
+        write_exact_ov(hPipe, &ack, 1);
     } else if (resp.payload_len > 0) {
         out_pixels.resize(resp.payload_len);
-        ok = read_exact(hPipe, out_pixels.data(), resp.payload_len);
+        ok = read_exact_ov(hPipe, out_pixels.data(), resp.payload_len, cancel_ev, out_cancelled);
     }
 
     CloseHandle(hPipe);
@@ -209,14 +301,18 @@ inline bool client_encode_via_service(
     const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t thumb_max_dim,
     std::vector<uint8_t>& out_hpcm,
     double* out_ms = nullptr, bool* out_gpu = nullptr,
-    const ClientProgressFn& progress_cb = nullptr, bool* out_cancelled = nullptr)
+    const ClientProgressFn& progress_cb = nullptr, bool* out_cancelled = nullptr,
+    HANDLE cancel_ev = nullptr)
 {
     if (out_cancelled) *out_cancelled = false;
     size_t rgb_bytes = (size_t)w * h * 3;
-    if (!rgb || w == 0 || h == 0 || rgb_bytes > 128u * 1024 * 1024) return false;
+    if (!rgb || w == 0 || h == 0 || rgb_bytes > IPC_MAX_PAYLOAD) return false;
 
-    HANDLE hPipe = open_pipe_retry();
-    if (hPipe == INVALID_HANDLE_VALUE) return false;
+    HANDLE hPipe = open_pipe_retry(500, cancel_ev);
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        if (cancel_ev && WaitForSingleObject(cancel_ev, 0) == WAIT_OBJECT_0 && out_cancelled) *out_cancelled = true;
+        return false;
+    }
 
     IpcReqHeader req = {};
     req.magic = IPC_MAGIC;
@@ -226,20 +322,21 @@ inline bool client_encode_via_service(
     req.width = w;
     req.height = h;
 
-    if (!write_exact(hPipe, &req, sizeof(req)) || !write_exact(hPipe, rgb, rgb_bytes)) {
+    if (!write_exact_ov(hPipe, &req, sizeof(req), cancel_ev, out_cancelled) ||
+        !write_exact_ov(hPipe, rgb, rgb_bytes, cancel_ev, out_cancelled)) {
         CloseHandle(hPipe);
         return false;
     }
 
     IpcRespHeader resp = {};
-    if (!read_response_with_progress(hPipe, resp, progress_cb, out_cancelled) || resp.status != 0 || resp.payload_len == 0) {
+    if (!read_response_with_progress(hPipe, resp, progress_cb, cancel_ev, out_cancelled) || resp.status != 0 || resp.payload_len == 0) {
         if (resp.status == -99 && out_cancelled) *out_cancelled = true;
         CloseHandle(hPipe);
         return false;
     }
 
     out_hpcm.resize(resp.payload_len);
-    bool ok = read_exact(hPipe, out_hpcm.data(), resp.payload_len);
+    bool ok = read_exact_ov(hPipe, out_hpcm.data(), resp.payload_len, cancel_ev, out_cancelled);
     CloseHandle(hPipe);
     if (ok) {
         if (out_ms) *out_ms = resp.elapsed_ms;

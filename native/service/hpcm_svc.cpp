@@ -212,7 +212,7 @@ public:
         if (hpcm_probe_memory(data, len, &info) == 0 && info.model_hash != 0) {
             target_hash = info.model_hash;
         }
-        if (prog_fn && prog_fn(2, 6, "Loading neural codec...", prog_ud) != 0) {
+        if (prog_fn && prog_fn(0, 0, "Loading neural codec...", prog_ud) != 0) {
             err = "Cancelled by user"; return -99;
         }
         HpcmContext* ctx = get_context_locked(target_hash, err);
@@ -228,7 +228,7 @@ public:
                        uint8_t** out_buf, size_t* out_size, HpcmStats* out_st, std::string& err,
                        HpcmProgressFn prog_fn = nullptr, void* prog_ud = nullptr) {
         std::lock_guard<std::mutex> lk(mtx_);
-        if (prog_fn && prog_fn(2, 6, "Loading neural codec...", prog_ud) != 0) {
+        if (prog_fn && prog_fn(0, 0, "Loading neural codec...", prog_ud) != 0) {
             err = "Cancelled by user"; return -99;
         }
         HpcmContext* ctx = get_context_locked(req_hash, err);
@@ -243,7 +243,7 @@ public:
     bool encode_file_to_path(const std::wstring& src_path, const std::wstring& dst_path, int thumb_dim, std::string& err,
                              HpcmProgressFn prog_fn = nullptr, void* prog_ud = nullptr) {
         std::lock_guard<std::mutex> lk(mtx_);
-        if (prog_fn && prog_fn(2, 6, "Loading neural codec...", prog_ud) != 0) {
+        if (prog_fn && prog_fn(0, 0, "Loading neural codec...", prog_ud) != 0) {
             err = "Cancelled by user"; return false;
         }
         HpcmContext* ctx = get_context_locked(0, err);
@@ -267,7 +267,7 @@ public:
             err = hpcm_last_error();
             return false;
         }
-        if (prog_fn && prog_fn(2, 6, "Loading neural codec...", prog_ud) != 0) {
+        if (prog_fn && prog_fn(0, 0, "Loading neural codec...", prog_ud) != 0) {
             err = "Cancelled by user"; return false;
         }
         HpcmContext* ctx = get_context_locked(info.model_hash, err);
@@ -598,20 +598,16 @@ private:
         uint64_t seq = ++tmp_seq_;
         DWORD pid = GetCurrentProcessId();
 
-        auto ensure_progress = [&](const std::wstring& title, const std::wstring& verb) -> hpcm::ScopedWindowsProgress& {
+        auto ensure_progress = [&](const std::wstring& title, const std::wstring& verb,
+                                   uint32_t w, uint32_t h, bool is_enc) -> hpcm::ScopedWindowsProgress& {
             std::wstring l1 = (batch_total > 1)
                 ? (verb + L" (" + std::to_wstring(batch_idx + 1) + L" of " + std::to_wstring(batch_total) + L"): " + p.filename().wstring())
                 : (verb + L" " + p.filename().wstring());
-            int base_pct = (batch_total > 1) ? ((batch_idx * 100) / batch_total) : 0;
-            int span_pct = (batch_total > 1) ? std::max(1, 100 / batch_total) : 100;
             if (!batch_prog) {
                 batch_prog = std::make_unique<hpcm::ScopedWindowsProgress>(
-                    title, l1, L"Preparing...", 200, true);
-            } else {
-                batch_prog->set_line1(l1);
+                    title, l1, L"Preparing...", 120, true, is_enc);
             }
-            batch_prog->set_subrange(base_pct, span_pct);
-            batch_prog->update(2, 6, L"Preparing...");
+            batch_prog->begin_batch_item(title, l1, w, h, is_enc, batch_idx, batch_total);
             return *batch_prog;
         };
 
@@ -620,7 +616,7 @@ private:
             if (is_hpcm) return false; // already HPCM!
             if (!looks_like_standard_image(magic, rd)) return false; // not an image!
 
-            auto& progress = ensure_progress(L"HPCM - Compressing", L"Compressing");
+            auto& progress = ensure_progress(L"HPCM - Compressing", L"Compressing", 0, 0, true);
 
             fs::path tmp_path = p.parent_path() / (p.stem().wstring() + L".hpcm_tmp_" +
                                 std::to_wstring(pid) + L"_" + std::to_wstring(seq) + L".hpcm");
@@ -636,7 +632,7 @@ private:
                 DeleteFileW(tmp_path.c_str());
                 return true;
             }
-            progress.update(97, 99, L"Replacing file...");
+            progress.update(990, 998, L"Replacing file...");
             mark_self_write(lower_path);
             bool swapped = false;
             for (int r = 0; r < 6; ++r) {
@@ -651,7 +647,8 @@ private:
                 DeleteFileW(tmp_path.c_str());
                 return true;
             }
-            progress.update(100, 100, L"Done");
+            progress.finish_item_calibration();
+            progress.update(1000, 1000, L"Done");
             last_active_ms_.store(now_steady_ms());
             SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, full_path.c_str(), nullptr);
             return true;
@@ -659,7 +656,9 @@ private:
             // Rename-to-Decode: real HPCMBIT2 file renamed to *.png/.jpg/.jpeg/.bmp/.tif/.tiff
             if (!is_hpcm) return false; // regular image rename -- ignore!
 
-            auto& progress = ensure_progress(L"HPCM - Decoding", L"Decoding");
+            HpcmFileInfo info = {};
+            hpcm_probe_file(hpcm::wide_to_utf8(full_path).c_str(), &info);
+            auto& progress = ensure_progress(L"HPCM - Decoding", L"Decoding", info.width, info.height, false);
 
             fs::path tmp_path = p.parent_path() / (p.stem().wstring() + L".hpcm_tmp_" +
                                 std::to_wstring(pid) + L"_" + std::to_wstring(seq) + ext);
@@ -675,7 +674,7 @@ private:
                 DeleteFileW(tmp_path.c_str());
                 return true;
             }
-            progress.update(97, 99, L"Replacing file...");
+            progress.update(990, 998, L"Replacing file...");
             mark_self_write(lower_path);
             bool swapped = false;
             for (int r = 0; r < 6; ++r) {
@@ -690,7 +689,8 @@ private:
                 DeleteFileW(tmp_path.c_str());
                 return true;
             }
-            progress.update(100, 100, L"Done");
+            progress.finish_item_calibration();
+            progress.update(1000, 1000, L"Done");
             last_active_ms_.store(now_steady_ms());
             SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, full_path.c_str(), nullptr);
             return true;
@@ -913,7 +913,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 resp.status = ok ? 0 : -1;
                 if (!peek_only && ok) last_active_ms.store(now_steady_ms());
                 write_ov(&resp, sizeof(resp));
-            } else if (req.cmd == hpcm_ipc::CMD_DECODE && req.payload_len > 0 && req.payload_len <= 128u * 1024 * 1024) {
+            } else if (req.cmd == hpcm_ipc::CMD_DECODE && req.payload_len > 0 && req.payload_len <= hpcm_ipc::IPC_MAX_PAYLOAD) {
                 last_active_ms.store(now_steady_ms());
                 std::vector<uint8_t> blob(req.payload_len);
                 if (read_ov(blob.data(), blob.size())) {
@@ -921,24 +921,67 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                     HpcmStats st = {};
                     std::string err;
                     bool stream_prog = (req.flags & hpcm_ipc::IPC_FLAG_STREAM_PROGRESS) != 0;
+
+                    struct StreamCtx {
+                        decltype(write_ov)* wfn;
+                        HANDLE cancel_ev;
+                        bool broken;
+                    };
+                    uint8_t cancel_byte = 0;
+                    DWORD cancel_rd = 0;
+                    OVERLAPPED cancel_ov = {};
+                    bool cancel_armed = false;
+                    StreamCtx sctx = { &write_ov, nullptr, false };
+                    if (stream_prog) {
+                        cancel_ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                        if (cancel_ov.hEvent) {
+                            BOOL rok = ReadFile(hPipe, &cancel_byte, 1, &cancel_rd, &cancel_ov);
+                            if (rok || GetLastError() != ERROR_IO_PENDING) {
+                                sctx.broken = true; // Client already closed pipe or sent abort
+                            } else {
+                                cancel_armed = true;
+                                sctx.cancel_ev = cancel_ov.hEvent;
+                            }
+                        }
+                    }
+
                     auto prog_cb = [](int32_t pct, int32_t cap, const char* stage, void* ud) -> int32_t {
-                        auto* wfn = static_cast<decltype(write_ov)*>(ud);
+                        auto* sc = static_cast<StreamCtx*>(ud);
+                        if (sc->broken) return 1;
+                        if (sc->cancel_ev && WaitForSingleObject(sc->cancel_ev, 0) == WAIT_OBJECT_0) {
+                            sc->broken = true;
+                            return 1;
+                        }
+                        if (pct < 0 && cap < 0) return 0; // fast cancel-poll only (zero pipe overhead!)
                         hpcm_ipc::IpcProgressPacket pkt = {};
                         pkt.magic = hpcm_ipc::IPC_PROG_MAGIC;
                         pkt.pct = pct;
                         pkt.cap_pct = cap;
                         if (stage) std::strncpy(pkt.stage, stage, sizeof(pkt.stage) - 1);
-                        return (*wfn)(&pkt, sizeof(pkt)) ? 0 : 1; // broken pipe = client cancelled!
+                        if (!(*sc->wfn)(&pkt, sizeof(pkt))) {
+                            sc->broken = true;
+                            return 1;
+                        }
+                        return 0;
                     };
                     int32_t rc = host.decode_memory(blob.data(), blob.size(), req.model_hash, (req.flags & 1u) ? 1 : 0,
                                                     &pix, &w, &h, &st, err,
                                                     stream_prog ? +prog_cb : nullptr,
-                                                    stream_prog ? static_cast<void*>(&write_ov) : nullptr);
+                                                    stream_prog ? static_cast<void*>(&sctx) : nullptr);
+                    if (cancel_armed) {
+                        CancelIoEx(hPipe, &cancel_ov);
+                        DWORD dummy = 0;
+                        GetOverlappedResult(hPipe, &cancel_ov, &dummy, TRUE);
+                    }
+                    if (cancel_ov.hEvent) CloseHandle(cancel_ov.hEvent);
+
                     if (rc != 0 || !pix) {
                         resp.status = (rc != 0) ? rc : -1;
                         resp.payload_len = (uint32_t)err.size();
-                        write_ov(&resp, sizeof(resp));
-                        if (!err.empty()) write_ov(err.data(), err.size());
+                        if (!sctx.broken) {
+                            write_ov(&resp, sizeof(resp));
+                            if (!err.empty()) write_ov(err.data(), err.size());
+                        }
                     } else {
                         size_t nbytes = (size_t)w * h * 4;
                         char shm_name[64];
@@ -980,7 +1023,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                     }
                 }
                 last_active_ms.store(now_steady_ms());
-            } else if (req.cmd == hpcm_ipc::CMD_ENCODE && req.payload_len > 0 && req.payload_len <= 128u * 1024 * 1024 &&
+            } else if (req.cmd == hpcm_ipc::CMD_ENCODE && req.payload_len > 0 && req.payload_len <= hpcm_ipc::IPC_MAX_PAYLOAD &&
                        req.width > 0 && req.height > 0 && (size_t)req.width * req.height * 3 == req.payload_len) {
                 last_active_ms.store(now_steady_ms());
                 std::vector<uint8_t> rgb(req.payload_len);
@@ -991,24 +1034,67 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                     std::string err;
                     bool stream_prog = (req.flags & hpcm_ipc::IPC_FLAG_STREAM_PROGRESS) != 0;
                     int32_t thumb_dim = (int32_t)(req.flags & 0xFFFFu);
+
+                    struct StreamCtx {
+                        decltype(write_ov)* wfn;
+                        HANDLE cancel_ev;
+                        bool broken;
+                    };
+                    uint8_t cancel_byte = 0;
+                    DWORD cancel_rd = 0;
+                    OVERLAPPED cancel_ov = {};
+                    bool cancel_armed = false;
+                    StreamCtx sctx = { &write_ov, nullptr, false };
+                    if (stream_prog) {
+                        cancel_ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                        if (cancel_ov.hEvent) {
+                            BOOL rok = ReadFile(hPipe, &cancel_byte, 1, &cancel_rd, &cancel_ov);
+                            if (rok || GetLastError() != ERROR_IO_PENDING) {
+                                sctx.broken = true;
+                            } else {
+                                cancel_armed = true;
+                                sctx.cancel_ev = cancel_ov.hEvent;
+                            }
+                        }
+                    }
+
                     auto prog_cb = [](int32_t pct, int32_t cap, const char* stage, void* ud) -> int32_t {
-                        auto* wfn = static_cast<decltype(write_ov)*>(ud);
+                        auto* sc = static_cast<StreamCtx*>(ud);
+                        if (sc->broken) return 1;
+                        if (sc->cancel_ev && WaitForSingleObject(sc->cancel_ev, 0) == WAIT_OBJECT_0) {
+                            sc->broken = true;
+                            return 1;
+                        }
+                        if (pct < 0 && cap < 0) return 0;
                         hpcm_ipc::IpcProgressPacket pkt = {};
                         pkt.magic = hpcm_ipc::IPC_PROG_MAGIC;
                         pkt.pct = pct;
                         pkt.cap_pct = cap;
                         if (stage) std::strncpy(pkt.stage, stage, sizeof(pkt.stage) - 1);
-                        return (*wfn)(&pkt, sizeof(pkt)) ? 0 : 1;
+                        if (!(*sc->wfn)(&pkt, sizeof(pkt))) {
+                            sc->broken = true;
+                            return 1;
+                        }
+                        return 0;
                     };
                     int32_t rc = host.encode_rgb(rgb.data(), req.width, req.height, thumb_dim, req.model_hash,
                                                  &out_buf, &out_sz, &st, err,
                                                  stream_prog ? +prog_cb : nullptr,
-                                                 stream_prog ? static_cast<void*>(&write_ov) : nullptr);
+                                                 stream_prog ? static_cast<void*>(&sctx) : nullptr);
+                    if (cancel_armed) {
+                        CancelIoEx(hPipe, &cancel_ov);
+                        DWORD dummy = 0;
+                        GetOverlappedResult(hPipe, &cancel_ov, &dummy, TRUE);
+                    }
+                    if (cancel_ov.hEvent) CloseHandle(cancel_ov.hEvent);
+
                     if (rc != 0 || !out_buf) {
                         resp.status = (rc != 0) ? rc : -1;
                         resp.payload_len = (uint32_t)err.size();
-                        write_ov(&resp, sizeof(resp));
-                        if (!err.empty()) write_ov(err.data(), err.size());
+                        if (!sctx.broken) {
+                            write_ov(&resp, sizeof(resp));
+                            if (!err.empty()) write_ov(err.data(), err.size());
+                        }
                     } else {
                         resp.status = 0;
                         resp.width = req.width;

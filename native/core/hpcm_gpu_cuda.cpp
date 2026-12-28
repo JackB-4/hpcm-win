@@ -602,22 +602,28 @@ public:
                            const CuCrossAttn& a, CuBuf& h_out) {
         uint32_t M = H * W;
         size_t bytes = (size_t)M * a.C * 4u;
-        ensure_buf(attn_q_, bytes); ensure_buf(attn_k_, bytes);
-        ensure_buf(attn_v_, bytes); ensure_buf(attn_o_, bytes);
+        // Alias Q/K/V inside tmp2_ (3 * M * 640 * 4 = M * 1920 * 4) and O inside buf_a_ (M * 960 * 4)
+        // — saves a full 2.0 GB of VRAM on 48 MP photos with ZERO extra allocations!
+        ensure_buf(tmp2_,  bytes * 3u);
+        ensure_buf(buf_a_, bytes);
+        CUdeviceptr ptr_q = tmp2_.ptr;
+        CUdeviceptr ptr_k = tmp2_.ptr + bytes;
+        CUdeviceptr ptr_v = tmp2_.ptr + bytes * 2u;
+        CUdeviceptr ptr_o = buf_a_.ptr;
 
-        // Reuse quantized x_t for q & o, and quantized h_prev for k & v! (HALVES quant_act calls in cross_attn!!)
+        // Reuse quantized x_t for q & o, and quantized h_prev for k & v!
         launch_quant_act(x_t.ptr, M, a.C, a.q.K);
-        launch_gemm_prequant(M, a.q, attn_q_.ptr);
-        launch_gemm_prequant(M, a.o, attn_o_.ptr);
+        launch_gemm_prequant(M, a.q, ptr_q);
+        launch_gemm_prequant(M, a.o, ptr_o);
 
         launch_quant_act(h_prev.ptr, M, a.C, a.k.K);
-        launch_gemm_prequant(M, a.k, attn_k_.ptr);
-        launch_gemm_prequant(M, a.v, attn_v_.ptr);
+        launch_gemm_prequant(M, a.k, ptr_k);
+        launch_gemm_prequant(M, a.v, ptr_v);
 
         float inv_sqrt = 1.0f / std::sqrt(20.0f);
         uint32_t aC = a.C, aWin = a.ws, aHeads = a.heads;
         uint32_t groups = (H / aWin) * (W / aWin) * aHeads;
-        void* args[] = { &attn_q_.ptr, &attn_k_.ptr, &attn_v_.ptr, &attn_o_.ptr, &h_out.ptr,
+        void* args[] = { &ptr_q, &ptr_k, &ptr_v, &ptr_o, &h_out.ptr,
                          &H, &W, &aC, &aWin, &aHeads, &inv_sqrt };
         cu_.cuLaunchKernel(fn_attn_, groups, 1, 1, 64, 1, 1, 0, stream_main_, args, nullptr);
     }
@@ -666,17 +672,18 @@ public:
         cu_.cuLaunchKernel(fn_unpack2_f16_, (total + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
     }
 
-    void launch_pconv_rb_f16(CuBuf& x_buf, uint32_t H, uint32_t W, const CuPConvRB& rb) {
+    bool launch_pconv_rb_f16(CuBuf& x_buf, uint32_t H, uint32_t W, const CuPConvRB& rb, bool check_cancel = false) {
         uint32_t C = rb.C, N1 = rb.N1, M = H * W;
-        ensure_buf(tmp_n1_, (size_t)M * N1 * 2u);
+        if (!ensure_buf(tmp_n1_, (size_t)M * N1 * 2u)) return false;
 
         uint32_t strip_rows = std::max(1u, std::min(H, 65536u / std::max(1u, W)));
         for (uint32_t y0 = 0; y0 < H; y0 += strip_rows) {
+            if (check_cancel && is_cancelled()) return false;
             uint32_t rows = std::min(strip_rows, H - y0);
             uint32_t ms = rows * W;
-            ensure_buf(q_i8_, (size_t)ms * rb.pconv.K);
-            ensure_buf(q_sc_, (size_t)ms * 4u);
-            ensure_buf(q_mn_, (size_t)ms * 4u);
+            if (!ensure_buf(q_i8_, (size_t)ms * rb.pconv.K) ||
+                !ensure_buf(q_sc_, (size_t)ms * 4u) ||
+                !ensure_buf(q_mn_, (size_t)ms * 4u)) return false;
             uint32_t K_pad = rb.pconv.K;
             void* args[] = { &x_buf.ptr, &q_i8_.ptr, &q_sc_.ptr, &q_mn_.ptr, &H, &W, &C, &N1, &K_pad, &y0, &rows };
             cu_.cuLaunchKernel(fn_im2col_q_f16_, (ms + 7u) / 8u, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
@@ -685,12 +692,13 @@ public:
         }
 
         uint32_t chunk_m = std::min(M, 65536u);
-        ensure_buf(tmp2_, (size_t)chunk_m * rb.c1.N * 2u);
+        if (!ensure_buf(tmp2_, (size_t)chunk_m * rb.c1.N * 2u)) return false;
         for (uint32_t m0 = 0; m0 < M; m0 += chunk_m) {
+            if (check_cancel && is_cancelled()) return false;
             uint32_t cm = std::min(chunk_m, M - m0);
-            ensure_buf(q_i8_, (size_t)cm * C);
-            ensure_buf(q_sc_, (size_t)cm * 4u);
-            ensure_buf(q_mn_, (size_t)cm * 4u);
+            if (!ensure_buf(q_i8_, (size_t)cm * C) ||
+                !ensure_buf(q_sc_, (size_t)cm * 4u) ||
+                !ensure_buf(q_mn_, (size_t)cm * 4u)) return false;
             CUdeviceptr p_n1 = tmp_n1_.ptr + (size_t)m0 * N1 * 2u;
             CUdeviceptr p_x  = x_buf.ptr   + (size_t)m0 * C * 2u;
             void* margs[] = { &p_n1, &p_x, &q_i8_.ptr, &q_sc_.ptr, &q_mn_.ptr, &cm, &C, &N1 };
@@ -700,42 +708,78 @@ public:
             launch_quant_act_f16(tmp2_.ptr, cm, rb.c2.K, rb.c2.K);
             launch_gemm_prequant(cm, rb.c2, p_x, 2u | 8u, p_x);  // + FP16 Res -> FP16 out
         }
+        return true;
     }
 
     // ---- Subnetworks ----
 
-    void gpu_g_a(const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t stride, uint32_t Hp, uint32_t Wp) {
+    bool gpu_g_a(const uint8_t* rgb, uint32_t w, uint32_t h, uint32_t stride, uint32_t Hp, uint32_t Wp, std::string& err) {
+        const bool prog = has_progress_cb();
+        const bool huge = ((uint64_t)Hp * Wp >= 10000000ull);
+        auto stage_sync = [&](int32_t pm, int32_t cap, const char* lbl) -> bool {
+            if (prog || huge) cu_.cuStreamSynchronize(stream_main_);
+            if (prog && !report_progress(pm, cap, lbl)) { err = "Cancelled by user"; return false; }
+            return true;
+        };
+
         uint32_t pad_l = (Wp - w) / 2u, pad_t = (Hp - h) / 2u;
         size_t rgb_bytes = (size_t)h * stride;
-        ensure_pinned(pin_rgb_, rgb_bytes);
-        ensure_buf(rgb_in_, rgb_bytes);
+        if (!ensure_pinned(pin_rgb_, rgb_bytes) || !ensure_buf(rgb_in_, rgb_bytes)) {
+            err = "GPU out of memory allocating input image buffer"; return false;
+        }
         std::memcpy(pin_rgb_.ptr, rgb, rgb_bytes);
         cu_.cuMemcpyHtoDAsync(rgb_in_.ptr, pin_rgb_.ptr, rgb_bytes, stream_main_);
 
         uint32_t h1 = Hp / 2u, w1 = Wp / 2u;
-        ensure_buf(buf_b_, (size_t)h1 * w1 * 96u * 2u);
+        if (!ensure_buf(buf_b_, (size_t)h1 * w1 * 96u * 2u)) {
+            err = "GPU out of memory for stage 1 features"; return false;
+        }
         {
-            // Fused uint8 RGB + pad + conv4x4_down -> FP16 (ZERO float32 input image buffer!)
             void* args[] = { &rgb_in_.ptr, &ga_c0_w_, &ga_c0_b_, &buf_b_.ptr, &w, &h, &stride, &Wp, &Hp, &pad_l, &pad_t };
             cu_.cuLaunchKernel(fn_conv4_u8_f16_, (w1 + 7u) / 8u, h1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
         }
-        launch_pconv_rb_f16(buf_b_, h1, w1, ga_rb0_);
-        launch_pconv_rb_f16(buf_b_, h1, w1, ga_rb1_);
+        if (!launch_pconv_rb_f16(buf_b_, h1, w1, ga_rb0_, prog)) {
+            cu_.cuStreamSynchronize(stream_main_);
+            err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_a rb0"; return false;
+        }
+        if (huge && !stage_sync(70, 135, "Analyzing image (1 of 4)...")) return false;
+        if (!launch_pconv_rb_f16(buf_b_, h1, w1, ga_rb1_, prog)) {
+            cu_.cuStreamSynchronize(stream_main_);
+            err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_a rb1"; return false;
+        }
+        if (!stage_sync(135, 240, "Analyzing image (2 of 4)...")) return false;
 
         uint32_t h2 = h1 / 2u, w2 = w1 / 2u;
-        ensure_buf(buf_a_, (size_t)h2 * w2 * 192u * 2u);
+        if (!ensure_buf(buf_a_, (size_t)h2 * w2 * 192u * 2u)) {
+            err = "GPU out of memory for stage 2 features"; return false;
+        }
         launch_conv2x2_down_f16(buf_b_.ptr, h1, w1, 96u, ga_d1_, buf_a_.ptr, true);
-        launch_pconv_rb_f16(buf_a_, h2, w2, ga_rb2_);
-        launch_pconv_rb_f16(buf_a_, h2, w2, ga_rb3_);
+        if (!launch_pconv_rb_f16(buf_a_, h2, w2, ga_rb2_, prog) ||
+            !launch_pconv_rb_f16(buf_a_, h2, w2, ga_rb3_, prog)) {
+            cu_.cuStreamSynchronize(stream_main_);
+            err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_a stage 2"; return false;
+        }
+        if (!stage_sync(240, 295, "Analyzing image (3 of 4)...")) return false;
 
         uint32_t h3 = h2 / 2u, w3 = w2 / 2u;
-        ensure_buf(buf_b_, (size_t)h3 * w3 * 384u * 2u);
+        if (!ensure_buf(buf_b_, (size_t)h3 * w3 * 384u * 2u)) {
+            err = "GPU out of memory for stage 3 features"; return false;
+        }
         launch_conv2x2_down_f16(buf_a_.ptr, h2, w2, 192u, ga_d2_, buf_b_.ptr, true);
-        for (const auto& rb : ga_rbm_) launch_pconv_rb_f16(buf_b_, h3, w3, rb);
+        for (size_t k = 0; k < ga_rbm_.size(); ++k) {
+            if (!launch_pconv_rb_f16(buf_b_, h3, w3, ga_rbm_[k], prog)) {
+                cu_.cuStreamSynchronize(stream_main_);
+                err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_a stage 3"; return false;
+            }
+            if (k == 1 && !stage_sync(295, 350, "Analyzing image (4 of 4)...")) return false;
+        }
 
         uint32_t h4 = h3 / 2u, w4 = w3 / 2u;
-        ensure_buf(y_gpu_, (size_t)h4 * w4 * 320u * 4u);
+        if (!ensure_buf(y_gpu_, (size_t)h4 * w4 * 320u * 4u)) {
+            err = "GPU out of memory for latent buffer"; return false;
+        }
         launch_conv2x2_down_f16(buf_b_.ptr, h3, w3, 384u, ga_d3_, y_gpu_.ptr, false); // FP32 output -> exact entropy!
+        return true;
     }
 
     void gpu_h_a(uint32_t Hy, uint32_t Wy, float* z_pinned) {
@@ -777,31 +821,73 @@ public:
         launch_pconv_rb(common_g_, h2, w2, hs_rb3_);
     }
 
-    void gpu_g_s_to_u8(CuBuf& y_hat_buf, uint32_t Hy, uint32_t Wy,
-                       uint32_t orig_w, uint32_t orig_h, bool output_bgra, uint8_t* out_rgba) {
+    bool gpu_g_s_to_u8(CuBuf& y_hat_buf, uint32_t Hy, uint32_t Wy,
+                       uint32_t orig_w, uint32_t orig_h, bool output_bgra, uint8_t* out_rgba, std::string& err) {
+        const bool prog = has_progress_cb();
+        const uint32_t Hp_est = Hy * 16u, Wp_est = Wy * 16u;
+        const bool huge = ((uint64_t)Hp_est * Wp_est >= 10000000ull);
+        auto stage_sync = [&](int32_t pm, int32_t cap, const char* lbl) -> bool {
+            if (prog || huge) cu_.cuStreamSynchronize(stream_main_);
+            if (prog && !report_progress(pm, cap, lbl)) { err = "Cancelled by user"; return false; }
+            return true;
+        };
+
         uint32_t h3 = Hy * 2u, w3 = Wy * 2u;
-        ensure_buf(buf_b_, (size_t)h3 * w3 * 384u * 2u);
+        if (!ensure_buf(buf_b_, (size_t)h3 * w3 * 384u * 2u)) {
+            err = "GPU out of memory in g_s stage 1"; return false;
+        }
         launch_deconv2x2_up_f16(y_hat_buf.ptr, Hy, Wy, 384u, gs_u0_, buf_b_.ptr, false); // FP32 in -> FP16 out
-        for (const auto& rb : gs_rbm_) launch_pconv_rb_f16(buf_b_, h3, w3, rb);
+        for (size_t k = 0; k < gs_rbm_.size(); ++k) {
+            if (!launch_pconv_rb_f16(buf_b_, h3, w3, gs_rbm_[k], prog)) {
+                cu_.cuStreamSynchronize(stream_main_);
+                err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_s stage 1"; return false;
+            }
+            if (k == 1 && !stage_sync(705, 755, "Reconstructing image (2 of 4)...")) return false;
+        }
+        if (!stage_sync(755, 860, "Reconstructing image (3 of 4)...")) return false;
 
         uint32_t h2 = h3 * 2u, w2 = w3 * 2u;
-        ensure_buf(buf_a_, (size_t)h2 * w2 * 192u * 2u);
+        if (!ensure_buf(buf_a_, (size_t)h2 * w2 * 192u * 2u)) {
+            err = "GPU out of memory in g_s stage 3"; return false;
+        }
         launch_deconv2x2_up_f16(buf_b_.ptr, h3, w3, 192u, gs_u1_, buf_a_.ptr, true);
-        launch_pconv_rb_f16(buf_a_, h2, w2, gs_rb0_);
-        launch_pconv_rb_f16(buf_a_, h2, w2, gs_rb1_);
+        if (!launch_pconv_rb_f16(buf_a_, h2, w2, gs_rb0_, prog) ||
+            !launch_pconv_rb_f16(buf_a_, h2, w2, gs_rb1_, prog)) {
+            cu_.cuStreamSynchronize(stream_main_);
+            err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_s stage 3"; return false;
+        }
+        if (!stage_sync(860, 980, "Reconstructing image (4 of 4)...")) return false;
 
         uint32_t h1 = h2 * 2u, w1 = w2 * 2u;
-        ensure_buf(buf_b_, (size_t)h1 * w1 * 96u * 2u);
+        if (huge) {
+            if (buf_b_.ptr) { cu_.cuMemFree(buf_b_.ptr); buf_b_.ptr = 0; buf_b_.bytes = 0; }
+        }
+        if (!ensure_buf(buf_b_, (size_t)h1 * w1 * 96u * 2u)) {
+            err = "GPU out of memory in g_s stage 4"; return false;
+        }
         launch_deconv2x2_up_f16(buf_a_.ptr, h2, w2, 96u, gs_u2_, buf_b_.ptr, true);
-        launch_pconv_rb_f16(buf_b_, h1, w1, gs_rb2_);
-        launch_pconv_rb_f16(buf_b_, h1, w1, gs_rb3_);
+        if (huge) {
+            cu_.cuStreamSynchronize(stream_main_);
+            if (buf_a_.ptr)    { cu_.cuMemFree(buf_a_.ptr);    buf_a_.ptr = 0;    buf_a_.bytes = 0; }
+            if (pack_buf_.ptr) { cu_.cuMemFree(pack_buf_.ptr); pack_buf_.ptr = 0; pack_buf_.bytes = 0; }
+        }
+        if (!launch_pconv_rb_f16(buf_b_, h1, w1, gs_rb2_, prog)) {
+            cu_.cuStreamSynchronize(stream_main_);
+            err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_s rb2"; return false;
+        }
+        if (huge && !stage_sync(920, 980, "Reconstructing image (4 of 4)...")) return false;
+        if (!launch_pconv_rb_f16(buf_b_, h1, w1, gs_rb3_, prog)) {
+            cu_.cuStreamSynchronize(stream_main_);
+            err = is_cancelled() ? "Cancelled by user" : "GPU out of memory in g_s rb3"; return false;
+        }
 
         uint32_t Hp = h1 * 2u, Wp = w1 * 2u;
         uint32_t pad_l = (Wp - orig_w) / 2u, pad_t = (Hp - orig_h) / 2u;
         uint32_t bgra_u = output_bgra ? 1u : 0u;
         size_t out_bytes = (size_t)orig_w * orig_h * 4u;
-        ensure_buf(rgba_out_, out_bytes);
-        ensure_pinned(pin_rgba_, out_bytes);
+        if (!ensure_buf(rgba_out_, out_bytes) || !ensure_pinned(pin_rgba_, out_bytes)) {
+            err = "GPU out of memory allocating output image buffer"; return false;
+        }
 
         void* args[] = { &buf_b_.ptr, &gs_cl_w_, &gs_cl_b_, &rgba_out_.ptr,
                          &h1, &w1, &orig_w, &orig_h, &pad_l, &pad_t, &bgra_u };
@@ -809,6 +895,7 @@ public:
         cu_.cuMemcpyDtoHAsync(pin_rgba_.ptr, rgba_out_.ptr, out_bytes, stream_main_);
         cu_.cuStreamSynchronize(stream_main_);
         std::memcpy(out_rgba, pin_rgba_.ptr, out_bytes);
+        return true;
     }
 
     // ---- Top-Level ZERO-STALL CUDA Encode ----
@@ -825,26 +912,43 @@ public:
         uint32_t H4 = Hy / 4u,  W4 = Wy / 4u;
         uint32_t Hz = H4,       Wz = W4;
 
-        // Pre-allocate scratch arenas once so ensure_buf NEVER triggers WDDM cuMemFree syncs mid-frame!
-        ensure_buf(buf_a_,  (size_t)Hp * Wp / 4u * 96u * 4u);
-        ensure_buf(buf_b_,  (size_t)Hp * Wp / 4u * 96u * 4u);
-        ensure_buf(tmp_n1_, (size_t)Hp * Wp / 4u * 24u * 4u);
-        ensure_buf(tmp2_,   (size_t)65536u * 1920u * 4u);
-        ensure_buf(q_i8_,   (size_t)65536u * 960u);
-        ensure_buf(q_sc_,   (size_t)65536u * 4u);
-        ensure_buf(q_mn_,   (size_t)65536u * 4u);
+        const bool huge_vram = ((uint64_t)Hp * Wp >= 24000000ull);
+        auto release_buf = [&](CuBuf& b) {
+            if (b.ptr) { cu_.cuMemFree(b.ptr); b.ptr = 0; b.bytes = 0; }
+        };
+
+        // Pre-allocate scratch arenas at EXACT FP16/FP32 peak sizes (fixes 2x VRAM over-allocation on 40+ MP photos!)
+        size_t f16_h1_bytes = (size_t)Hp * Wp / 4u * 96u * 2u;
+        size_t f16_n1_bytes = (size_t)Hp * Wp / 4u * 24u * 2u;
+        if (!ensure_buf(buf_a_,  std::max(f16_h1_bytes / 2u, (size_t)Hy * Wy * 960u * 4u)) ||
+            !ensure_buf(buf_b_,  f16_h1_bytes) ||
+            !ensure_buf(tmp_n1_, std::max(f16_n1_bytes, (size_t)Hy * Wy * 80u * 4u)) ||
+            !ensure_buf(tmp2_,   (size_t)65536u * 1920u * 4u) ||
+            !ensure_buf(q_i8_,   (size_t)65536u * 960u) ||
+            !ensure_buf(q_sc_,   (size_t)65536u * 4u) ||
+            !ensure_buf(q_mn_,   (size_t)65536u * 4u)) {
+            err = "GPU out of memory for " + std::to_string(w) + "x" + std::to_string(h) + " image";
+            return false;
+        }
 
         // 1. g_a & h_a on GPU (raw uint8 RGB upload -> zero CPU padding!)
-        if (!report_progress(5, 36, "Analyzing image...")) { err = "Cancelled by user"; return false; }
-        gpu_g_a(rgb, w, h, stride, Hp, Wp);
+        if (!report_progress(1, 135, "Analyzing image (1 of 4)...")) { err = "Cancelled by user"; return false; }
+        if (!gpu_g_a(rgb, w, h, stride, Hp, Wp, err)) return false;
         if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("g_a"); }
 
         size_t z_elems = (size_t)Hz * Wz * 256u;
-        ensure_pinned(pin_z_, z_elems * sizeof(float));
+        if (!ensure_pinned(pin_z_, z_elems * sizeof(float))) { err = "Out of host memory"; return false; }
         float* z_ptr = static_cast<float*>(pin_z_.ptr);
         gpu_h_a(Hy, Wy, z_ptr);
         prof.mark("h_a+rb");
-        if (!report_progress(38, 46, "Encoding hyperprior...")) { err = "Cancelled by user"; return false; }
+        if (huge_vram) {
+            // Free multi-GB g_a buffers (buf_b_, tmp_n1_, rgb_in_) before s3 allocates context buffers so 48+ MP stays 100% in 8 GB VRAM!
+            release_buf(rgb_in_);
+            release_buf(tmp_n1_);
+            release_buf(buf_b_);
+            release_buf(pack_buf_);
+        }
+        if (!report_progress(350, 375, "Encoding hyperprior...")) { err = "Cancelled by user"; return false; }
 
         // 2. rANS encode z (tiny, ~0.3 ms; persistent zero-alloc encoder!)
         enc_z_.clear();
@@ -863,22 +967,29 @@ public:
         // 3. h_s(z_hat) on GPU (keeps common_g_ on GPU — zero full-tensor readback!)
         gpu_h_s(z_ptr, Hz, Wz);
         if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("h_s"); }
+        if (!report_progress(375, 430, "Encoding coarse context...")) {
+            cu_.cuStreamSynchronize(stream_main_);
+            err = "Cancelled by user"; return false;
+        }
 
-        // 4. Allocate GPU HPCM working buffers + flat pinned (yq, sidx) stream for ALL 11 coding passes!
+        // 4. Allocate GPU HPCM working buffers + flat pinned (yq, sidx) stream
         size_t total_syms = (size_t)Hy * Wy * 320u;
-        ensure_buf(y_s2_g_,     (size_t)H2 * W2 * 320u * 4u);
-        ensure_buf(y_s1_g_,     (size_t)H4 * W4 * 320u * 4u);
-        ensure_buf(ctx_next_g_, (size_t)Hy * Wy * 640u * 4u);
-        ensure_buf(ctx_out_g_,  (size_t)Hy * Wy * 640u * 4u);
-        ensure_buf(ctx_new_g_,  (size_t)Hy * Wy * 640u * 4u);
-        ensure_buf(yhat_s1_g_,  (size_t)H4 * W4 * 320u * 4u);
-        ensure_buf(yhat_s2_g_,  (size_t)H2 * W2 * 320u * 4u);
-        ensure_buf(yhat_g_,     (size_t)Hy * Wy * 320u * 4u);
-        ensure_buf(buf_a_,      (size_t)Hy * Wy * 960u * 4u); // adp960
-        ensure_buf(enc_yq_g_,   total_syms * sizeof(int16_t));
-        ensure_buf(enc_sidx_g_, total_syms * sizeof(uint8_t));
-        ensure_pinned(pin_yq_,   total_syms * sizeof(int16_t));
-        ensure_pinned(pin_sidx_, total_syms * sizeof(uint8_t));
+        if (!ensure_buf(y_s2_g_,     (size_t)H2 * W2 * 320u * 4u) ||
+            !ensure_buf(y_s1_g_,     (size_t)H4 * W4 * 320u * 4u) ||
+            !ensure_buf(ctx_next_g_, (size_t)Hy * Wy * 640u * 4u) ||
+            !ensure_buf(ctx_out_g_,  (size_t)Hy * Wy * 640u * 4u) ||
+            !ensure_buf(ctx_new_g_,  (size_t)Hy * Wy * 640u * 4u) ||
+            !ensure_buf(yhat_s1_g_,  (size_t)H4 * W4 * 320u * 4u) ||
+            !ensure_buf(yhat_s2_g_,  (size_t)H2 * W2 * 320u * 4u) ||
+            !ensure_buf(yhat_g_,     (size_t)Hy * Wy * 320u * 4u) ||
+            !ensure_buf(buf_a_,      (size_t)Hy * Wy * 960u * 4u) ||
+            !ensure_buf(enc_yq_g_,   total_syms * sizeof(int16_t)) ||
+            !ensure_buf(enc_sidx_g_, total_syms * sizeof(uint8_t)) ||
+            !ensure_pinned(pin_yq_,   total_syms * sizeof(int16_t)) ||
+            !ensure_pinned(pin_sidx_, total_syms * sizeof(uint8_t))) {
+            cu_.cuStreamSynchronize(stream_main_);
+            err = "GPU out of memory for HPCM context buffers"; return false;
+        }
 
         // Extract Y_s1, Y_s2 & CtxS1 directly on GPU!
         {
@@ -891,7 +1002,6 @@ public:
             cu_.cuMemsetD8Async(yhat_s1_g_.ptr, 0, (size_t)H4 * W4 * 320u * 4u, stream_main_);
         }
 
-        // Helper: launch k_encode_step into contiguous slice [off .. off + count) and async copy to pinned!
         size_t step_off[11], step_cnt[11];
         size_t cur_off = 0;
         int pass_idx = 0;
@@ -905,7 +1015,6 @@ public:
             cu_.cuLaunchKernel(fn_enc_step_, (cnt + 255u) / 256u, 1, 1, 256, 1, 1, 0, stream_main_, args, nullptr);
             step_off[pass_idx] = cur_off;
             step_cnt[pass_idx] = cnt;
-            // Record event & async D2H copy on stream_xfer_ so CPU can rANS-encode concurrently with GPU!
             cu_.cuEventRecord(ev_sidx_ready_, stream_main_);
             cu_.cuStreamWaitEvent(stream_xfer_, ev_sidx_ready_, 0);
             cu_.cuMemcpyDtoHAsync(static_cast<int16_t*>(pin_yq_.ptr) + cur_off, dst_yq, cnt * sizeof(int16_t), stream_xfer_);
@@ -915,8 +1024,7 @@ public:
             ++pass_idx;
         };
 
-        // --- QUEUE ALL 11 HPCM ENCODE PASSES BACK-TO-BACK ON GPU (ZERO GPU STALLS!) ---
-        // Scale 1: step 0 & step 1
+        // Scale 1 (2 steps) + s1->s2 + Scale 2 (3 steps) + s2->s3 (passes 0..4)
         emit_enc_step(ctx_next_g_.ptr, y_s1_g_.ptr, yhat_s1_g_.ptr, H4, W4, 0u, 0u);
         launch_adaptor(ctx_next_g_, yhat_s1_g_, H4 * W4, adp_s1_[0], buf_a_);
         launch_spatial_prior(buf_a_, H4, W4, sp12_b1_, sp12_b2_, sp12_out_, adapt_[0], ctx_out_g_);
@@ -924,7 +1032,6 @@ public:
         emit_enc_step(ctx_out_g_.ptr, y_s1_g_.ptr, yhat_s1_g_.ptr, H4, W4, 0u, 1u);
         if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s1_gpu"); }
 
-        // Transition s1 -> s2 (100% GPU!)
         {
             uint32_t t = H2 * W2 * 80u;
             void* a[] = { &ctx_new_g_.ptr, &yhat_s1_g_.ptr, &common_g_.ptr, &ctx_out_g_.ptr, &yhat_s2_g_.ptr, &Hy, &Wy };
@@ -932,7 +1039,6 @@ public:
             launch_qlinear(ctx_out_g_.ptr, H2 * W2, ctx0_, ctx_next_g_.ptr);
         }
 
-        // Scale 2: steps 0..2
         for (uint32_t step = 0; step < 3u; ++step) {
             launch_adaptor(ctx_next_g_, yhat_s2_g_, H2 * W2, adp_s2_[step], buf_a_);
             launch_spatial_prior(buf_a_, H2, W2, sp12_b1_, sp12_b2_, sp12_out_, adapt_[step + 1], ctx_out_g_);
@@ -942,7 +1048,6 @@ public:
         }
         if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s2_gpu+trans"); }
 
-        // Transition s2 -> s3 (100% GPU!)
         {
             uint32_t t = Hy * Wy * 80u;
             void* a[] = { &ctx_next_g_.ptr, &yhat_s2_g_.ptr, &common_g_.ptr, &ctx_out_g_.ptr, &yhat_g_.ptr, &Hy, &Wy };
@@ -951,8 +1056,7 @@ public:
         }
         if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s2->s3_gpu"); }
 
-        // Scale 3: steps 0..5 (GPU runs continuously while CPU simultaneously starts rANS encoding below!)
-        for (uint32_t step = 0; step < 6u; ++step) {
+        auto launch_s3_step = [&](uint32_t step) {
             launch_adaptor(ctx_next_g_, yhat_g_, Hy * Wy, adp_s3_[step], buf_a_);
             launch_spatial_prior(buf_a_, Hy, Wy, sp3_b1_, sp3_b2_, sp3_out_, adapt_[step + 4], ctx_out_g_);
             if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s3_sp_gpu"); }
@@ -962,42 +1066,66 @@ public:
                 if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s3_attn_gpu"); }
             }
             emit_enc_step(ctx_out_g_.ptr, y_gpu_.ptr, yhat_g_.ptr, Hy, Wy, 2u, step);
-        }
+        };
 
-        // Now CPU encodes each pass as soon as its async DMA event completes (overlapped with GPU!)
-        if (!report_progress(46, 54, "Encoding context (1 of 6)...")) {
-            cu_.cuStreamSynchronize(stream_main_); cu_.cuStreamSynchronize(stream_xfer_);
-            err = "Cancelled by user"; return false;
-        }
         enc_y_.clear();
         enc_y_.reserve(total_syms);
         const int16_t* h_yq   = static_cast<const int16_t*>(pin_yq_.ptr);
         const uint8_t* h_sidx = static_cast<const uint8_t*>(pin_sidx_.ptr);
-        static constexpr const char* kCuEncSteps[6] = {
-            "Encoding context (2 of 6)...", "Encoding context (3 of 6)...",
-            "Encoding context (4 of 6)...", "Encoding context (5 of 6)...",
-            "Encoding context (6 of 6)...", "Finalizing bitstream..."
-        };
-        for (int p_i = 0; p_i < 11; ++p_i) {
-            cu_.cuEventSynchronize(ev_enc_[p_i]);
+        auto rans_encode_pass = [&](int p_i) {
             const int16_t* yq_p = h_yq + step_off[p_i];
             const uint8_t* si_p = h_sidx + step_off[p_i];
             size_t cnt = step_cnt[p_i];
             for (size_t i = 0; i < cnt; ++i) {
                 enc_y_.encode_symbol((int32_t)yq_p[i], (int32_t)si_p[i], m_.cdf_y);
             }
-            if (p_i >= 5) {
-                int s = p_i - 5;
-                int32_t pct = 56 + s * 8;
-                int32_t cap = (s < 5) ? (pct + 7) : 99;
-                if (!report_progress(pct, cap, kCuEncSteps[s])) {
+        };
+
+        // Pipelined 1-step-ahead Scale 3: 100% GPU<->CPU overlap AND strictly 1 step in flight for instant Cancel!
+        if (has_progress_cb()) {
+            // Wait for s1+s2 completion before starting s3 so cancel & timestamps are strictly accurate
+            for (int p_i = 0; p_i < 5; ++p_i) {
+                cu_.cuEventSynchronize(ev_enc_[p_i]);
+                rans_encode_pass(p_i);
+            }
+            if (!report_progress(430, 525, "Encoding context (1 of 6)...")) {
+                cu_.cuStreamSynchronize(stream_main_); cu_.cuStreamSynchronize(stream_xfer_);
+                err = "Cancelled by user"; return false;
+            }
+            launch_s3_step(0u);
+            static constexpr const char* kCuEncNext[6] = {
+                "Encoding context (2 of 6)...", "Encoding context (3 of 6)...",
+                "Encoding context (4 of 6)...", "Encoding context (5 of 6)...",
+                "Encoding context (6 of 6)...", "Finalizing bitstream..."
+            };
+            static constexpr int32_t kCuEncPm[6]  = { 525, 620, 715, 810, 905, 975 };
+            static constexpr int32_t kCuEncCap[6] = { 620, 715, 810, 905, 975, 995 };
+            for (uint32_t step = 0; step < 6u; ++step) {
+                cu_.cuEventSynchronize(ev_enc_[5 + step]); // GPU just finished `step` -> 0 steps in flight!
+                if (!report_progress(kCuEncPm[step], kCuEncCap[step], kCuEncNext[step])) {
                     cu_.cuStreamSynchronize(stream_main_); cu_.cuStreamSynchronize(stream_xfer_);
                     err = "Cancelled by user"; return false;
                 }
+                if (step + 1u < 6u) launch_s3_step(step + 1u); // Kick off next step immediately
+                rans_encode_pass(5 + (int)step);               // Overlapped with next GPU step!
+            }
+        } else {
+            // Benchmark/CLI path: zero-sync back-to-back queueing
+            for (uint32_t step = 0; step < 6u; ++step) launch_s3_step(step);
+            for (int p_i = 0; p_i < 11; ++p_i) {
+                cu_.cuEventSynchronize(ev_enc_[p_i]);
+                rans_encode_pass(p_i);
             }
         }
         prof.mark("y_rans_overlap");
         out.y_stream = enc_y_.flush(m_.cdf_y);
+        if (huge_vram) {
+            cu_.cuStreamSynchronize(stream_main_);
+            release_buf(buf_a_); release_buf(buf_b_); release_buf(tmp_n1_); release_buf(tmp2_);
+            release_buf(q_i8_); release_buf(y_gpu_); release_buf(yhat_g_); release_buf(common_g_);
+            release_buf(ctx_next_g_); release_buf(ctx_out_g_); release_buf(ctx_new_g_);
+            release_buf(enc_yq_g_); release_buf(enc_sidx_g_);
+        }
         prof.mark("y_rans_flush");
         prof.dump();
         return true;
@@ -1018,20 +1146,34 @@ public:
         uint32_t H2 = Hy / 2u, W2 = Wy / 2u;
         uint32_t H4 = Hz,      W4 = Wz;
 
-        // Pre-allocate scratch arenas once (zero WDDM cuMemFree syncs mid-frame!)
         uint32_t Hp = Hy * 16u, Wp = Wy * 16u;
-        ensure_buf(buf_a_,  (size_t)Hp * Wp / 4u * 96u * 4u);
-        ensure_buf(buf_b_,  (size_t)Hp * Wp / 4u * 96u * 4u);
-        ensure_buf(tmp_n1_, (size_t)Hp * Wp / 4u * 24u * 4u);
-        ensure_buf(tmp2_,   (size_t)65536u * 1920u * 4u);
-        ensure_buf(q_i8_,   (size_t)65536u * 960u);
-        ensure_buf(q_sc_,   (size_t)65536u * 4u);
-        ensure_buf(q_mn_,   (size_t)65536u * 4u);
+        const bool huge_vram = ((uint64_t)Hp * Wp >= 24000000ull);
+        auto release_buf = [&](CuBuf& b) {
+            if (b.ptr) { cu_.cuMemFree(b.ptr); b.ptr = 0; b.bytes = 0; }
+        };
+        if (huge_vram) {
+            // Ensure no leftover multi-GB g_a/g_s buffers compete with s3 VRAM!
+            release_buf(buf_b_); release_buf(tmp_n1_); release_buf(pack_buf_);
+            release_buf(rgb_in_); release_buf(rgba_out_);
+        } else {
+            size_t f16_h1_bytes = (size_t)Hp * Wp / 4u * 96u * 2u;
+            size_t f16_n1_bytes = (size_t)Hp * Wp / 4u * 24u * 2u;
+            if (!ensure_buf(buf_a_,  std::max(f16_h1_bytes / 2u, (size_t)Hy * Wy * 960u * 4u)) ||
+                !ensure_buf(buf_b_,  f16_h1_bytes) ||
+                !ensure_buf(tmp_n1_, std::max(f16_n1_bytes, (size_t)Hy * Wy * 80u * 4u)) ||
+                !ensure_buf(tmp2_,   (size_t)65536u * 1920u * 4u) ||
+                !ensure_buf(q_i8_,   (size_t)65536u * 960u) ||
+                !ensure_buf(q_sc_,   (size_t)65536u * 4u) ||
+                !ensure_buf(q_mn_,   (size_t)65536u * 4u)) {
+                err = "GPU out of memory for " + std::to_string(orig_w) + "x" + std::to_string(orig_h) + " image";
+                return false;
+            }
+        }
 
         // 1. rANS decode z -> pinned host buffer
-        if (!report_progress(5, 13, "Decoding hyperprior...")) { err = "Cancelled by user"; return false; }
+        if (!report_progress(1, 20, "Decoding hyperprior...")) { err = "Cancelled by user"; return false; }
         size_t z_elems = (size_t)Hz * Wz * 256u;
-        ensure_pinned(pin_z_, z_elems * sizeof(float));
+        if (!ensure_pinned(pin_z_, z_elems * sizeof(float))) { err = "Out of host memory"; return false; }
         float* z_ptr = static_cast<float*>(pin_z_.ptr);
         FastRansDecoder dec_z;
         dec_z.set_stream(z_data, z_len);
@@ -1046,19 +1188,26 @@ public:
         // 2. h_s(z_hat) + extract CtxS1 on GPU
         gpu_h_s(z_ptr, Hz, Wz);
         if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("h_s"); }
+        if (has_progress_cb()) {
+            cu_.cuStreamSynchronize(stream_main_);
+            if (!report_progress(20, 70, "Decoding coarse context...")) { err = "Cancelled by user"; return false; }
+        }
 
-        size_t max_step_syms = (size_t)Hy * Wy * 40u; // s3 step = 1/8 of full y; s1/s2 are <= this!
-        ensure_buf(ctx_next_g_, (size_t)Hy * Wy * 640u * 4u);
-        ensure_buf(ctx_out_g_,  (size_t)Hy * Wy * 640u * 4u);
-        ensure_buf(ctx_new_g_,  (size_t)Hy * Wy * 640u * 4u);
-        ensure_buf(yhat_s1_g_,  (size_t)H4 * W4 * 320u * 4u);
-        ensure_buf(yhat_s2_g_,  (size_t)H2 * W2 * 320u * 4u);
-        ensure_buf(yhat_g_,     (size_t)Hy * Wy * 320u * 4u);
-        ensure_buf(buf_a_,      (size_t)Hy * Wy * 960u * 4u);
-        ensure_buf(dec_sidx_g_, max_step_syms * sizeof(uint8_t));
-        ensure_buf(dec_yq_g_,   max_step_syms * sizeof(int16_t));
-        ensure_pinned(pin_sidx_, max_step_syms * sizeof(uint8_t));
-        ensure_pinned(pin_yq_,   max_step_syms * sizeof(int16_t));
+        size_t max_step_syms = (size_t)Hy * Wy * 40u;
+        if (!ensure_buf(ctx_next_g_, (size_t)Hy * Wy * 640u * 4u) ||
+            !ensure_buf(ctx_out_g_,  (size_t)Hy * Wy * 640u * 4u) ||
+            !ensure_buf(ctx_new_g_,  (size_t)Hy * Wy * 640u * 4u) ||
+            !ensure_buf(yhat_s1_g_,  (size_t)H4 * W4 * 320u * 4u) ||
+            !ensure_buf(yhat_s2_g_,  (size_t)H2 * W2 * 320u * 4u) ||
+            !ensure_buf(yhat_g_,     (size_t)Hy * Wy * 320u * 4u) ||
+            !ensure_buf(buf_a_,      (size_t)Hy * Wy * 960u * 4u) ||
+            !ensure_buf(dec_sidx_g_, max_step_syms * sizeof(uint8_t)) ||
+            !ensure_buf(dec_yq_g_,   max_step_syms * sizeof(int16_t)) ||
+            !ensure_pinned(pin_sidx_, max_step_syms * sizeof(uint8_t)) ||
+            !ensure_pinned(pin_yq_,   max_step_syms * sizeof(int16_t))) {
+            cu_.cuStreamSynchronize(stream_main_);
+            err = "GPU out of memory for HPCM decode buffers"; return false;
+        }
 
         uint8_t* h_sidx = static_cast<uint8_t*>(pin_sidx_.ptr);
         int16_t* h_yq   = static_cast<int16_t*>(pin_yq_.ptr);
@@ -1066,7 +1215,6 @@ public:
         FastRansDecoder dec_y;
         dec_y.set_stream(y_data, y_len);
 
-        // Helper: async gather uint8 sidx on main stream -> D2H on xfer stream!
         auto kickoff_sidx_readback = [&](CUdeviceptr ctx_ptr, uint32_t H, uint32_t W, uint32_t mode, uint32_t step) -> size_t {
             uint32_t activeC = (mode == 0u) ? 160u : ((mode == 1u) ? 80u : 40u);
             uint32_t cnt = H * W * activeC;
@@ -1105,11 +1253,10 @@ public:
         launch_adaptor(ctx_next_g_, yhat_s1_g_, H4 * W4, adp_s1_[0], buf_a_);
         launch_spatial_prior(buf_a_, H4, W4, sp12_b1_, sp12_b2_, sp12_out_, adapt_[0], ctx_out_g_);
         size_t cnt1 = kickoff_sidx_readback(ctx_out_g_.ptr, H4, W4, 0u, 1u);
-        // OVERLAP cross_attn_s1 on GPU with CPU rANS decode of s1 step 1!
         launch_cross_attn(ctx_out_g_, ctx_next_g_, H4, W4, attn_s1_, ctx_new_g_);
         finish_rans_and_scatter(cnt1, ctx_out_g_.ptr, yhat_s1_g_.ptr, H4, W4, 0u, 1u);
 
-        // --- Transition s1 -> s2 (100% GPU!) ---
+        // --- Transition s1 -> s2 ---
         {
             uint32_t t = H2 * W2 * 80u;
             void* a[] = { &ctx_new_g_.ptr, &yhat_s1_g_.ptr, &common_g_.ptr, &ctx_out_g_.ptr, &yhat_s2_g_.ptr, &Hy, &Wy };
@@ -1117,8 +1264,12 @@ public:
             launch_qlinear(ctx_out_g_.ptr, H2 * W2, ctx0_, ctx_next_g_.ptr);
         }
 
-        // --- Scale 2 (3 steps, overlapping cross_attn with CPU rANS!) ---
+        // --- Scale 2 ---
         for (uint32_t step = 0; step < 3u; ++step) {
+            if (is_cancelled()) {
+                cu_.cuStreamSynchronize(stream_main_); cu_.cuStreamSynchronize(stream_xfer_);
+                err = "Cancelled by user"; return false;
+            }
             launch_adaptor(ctx_next_g_, yhat_s2_g_, H2 * W2, adp_s2_[step], buf_a_);
             launch_spatial_prior(buf_a_, H2, W2, sp12_b1_, sp12_b2_, sp12_out_, adapt_[step + 1], ctx_out_g_);
             size_t cnt = kickoff_sidx_readback(ctx_out_g_.ptr, H2, W2, 1u, step);
@@ -1127,7 +1278,7 @@ public:
             finish_rans_and_scatter(cnt, ctx_out_g_.ptr, yhat_s2_g_.ptr, H2, W2, 1u, step);
         }
 
-        // --- Transition s2 -> s3 (100% GPU!) ---
+        // --- Transition s2 -> s3 ---
         {
             uint32_t t = Hy * Wy * 80u;
             void* a[] = { &ctx_next_g_.ptr, &yhat_s2_g_.ptr, &common_g_.ptr, &ctx_out_g_.ptr, &yhat_g_.ptr, &Hy, &Wy };
@@ -1137,15 +1288,17 @@ public:
         if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s1+s2+trans"); }
 
         // --- Scale 3 (6 steps, overlapping cross_attn_s3 with CPU rANS decode!) ---
-        if (!report_progress(14, 21, "Decoding context (1 of 6)...")) {
+        if (!report_progress(70, 170, "Decoding context (1 of 6)...")) {
             cu_.cuStreamSynchronize(stream_main_); cu_.cuStreamSynchronize(stream_xfer_);
             err = "Cancelled by user"; return false;
         }
         static constexpr const char* kCuDecSteps[6] = {
             "Decoding context (2 of 6)...", "Decoding context (3 of 6)...",
             "Decoding context (4 of 6)...", "Decoding context (5 of 6)...",
-            "Decoding context (6 of 6)...", "Reconstructing image..."
+            "Decoding context (6 of 6)...", "Reconstructing image (1 of 4)..."
         };
+        static constexpr int32_t kCuDecPm[6]  = { 170, 270, 370, 470, 570, 650 };
+        static constexpr int32_t kCuDecCap[6] = { 270, 370, 470, 570, 650, 705 };
         for (uint32_t step = 0; step < 6u; ++step) {
             launch_adaptor(ctx_next_g_, yhat_g_, Hy * Wy, adp_s3_[step], buf_a_);
             launch_spatial_prior(buf_a_, Hy, Wy, sp3_b1_, sp3_b2_, sp3_out_, adapt_[step + 4], ctx_out_g_);
@@ -1153,24 +1306,32 @@ public:
 
             size_t cnt = kickoff_sidx_readback(ctx_out_g_.ptr, Hy, Wy, 2u, step);
             if (step < 5u) {
-                // Runs on GPU SIMULTANEOUSLY while CPU decodes rANS symbols!!
                 launch_cross_attn(ctx_out_g_, ctx_next_g_, Hy, Wy, attn_s3_, ctx_new_g_);
                 std::swap(ctx_next_g_, ctx_new_g_);
             }
             finish_rans_and_scatter(cnt, ctx_out_g_.ptr, yhat_g_.ptr, Hy, Wy, 2u, step);
             if (prof.on) { cu_.cuStreamSynchronize(stream_main_); prof.mark("s3_attn+rans_ovl"); }
-            int32_t pct = (step < 5u) ? (22 + (int32_t)step * 8) : 64;
-            int32_t cap = (step < 5u) ? (pct + 7) : 92;
-            if (!report_progress(pct, cap, kCuDecSteps[step])) {
+            if (!report_progress(kCuDecPm[step], kCuDecCap[step], kCuDecSteps[step])) {
                 cu_.cuStreamSynchronize(stream_main_); cu_.cuStreamSynchronize(stream_xfer_);
                 err = "Cancelled by user"; return false;
             }
         }
 
         // 3. g_s + fused deconv4x4_up + crop + RGBA8/BGRA8 pack on GPU!
+        if (huge_vram) {
+            // Free 3+ GB of s3 context buffers before g_s allocates full-res FP16 feature buffers!
+            cu_.cuStreamSynchronize(stream_main_);
+            release_buf(common_g_); release_buf(ctx_next_g_); release_buf(ctx_out_g_); release_buf(ctx_new_g_);
+            release_buf(yhat_s1_g_); release_buf(yhat_s2_g_); release_buf(tmp2_); release_buf(q_i8_);
+            release_buf(dec_sidx_g_); release_buf(dec_yq_g_);
+        }
         out_rgba.resize((size_t)orig_w * orig_h * 4u);
-        gpu_g_s_to_u8(yhat_g_, Hy, Wy, orig_w, orig_h, output_bgra, out_rgba.data());
-        report_progress(94, 99, "Saving decoded image...");
+        if (!gpu_g_s_to_u8(yhat_g_, Hy, Wy, orig_w, orig_h, output_bgra, out_rgba.data(), err)) return false;
+        if (huge_vram) {
+            release_buf(buf_a_); release_buf(buf_b_); release_buf(tmp_n1_); release_buf(pack_buf_);
+            release_buf(yhat_g_); release_buf(rgba_out_);
+        }
+        report_progress(980, 995, "Saving decoded image...");
         prof.mark("g_s+u8_rb");
         prof.dump();
         return true;

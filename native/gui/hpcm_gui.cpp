@@ -196,13 +196,18 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
     }
 
     // Decode via warm background service first (~25-30ms on GPU), falling back in-proc if cold.
-    // Show native Windows progress bar only if decoding exceeds 200 ms (zero flicker on fast GPU opens!).
+    // Show native Windows 11 progress bar only if decoding exceeds 150 ms (zero flicker on fast GPU opens!).
+    HpcmFileInfo probe_info = {};
+    bool have_probe = (hpcm_probe_memory(blob.data(), blob.size(), &probe_info) == 0);
+
     hpcm::ScopedWindowsProgress progress(
         L"HPCM - Opening Image",
         L"Opening " + p.filename().wstring(),
         L"Preparing image for Windows Photos...",
-        200,
-        true);
+        150,
+        true,
+        false);
+    if (have_probe) progress.set_image_info(probe_info.width, probe_info.height, false);
 
     auto ipc_prog = [&progress](int32_t pct, int32_t cap, const char* stage) -> bool {
         progress.update_utf8(pct, cap, stage);
@@ -212,10 +217,12 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
     std::vector<uint8_t> bgra;
     uint32_t w = 0, h = 0;
     bool cancelled = false;
-    bool ok = hpcm_ipc::client_decode_via_service(blob.data(), blob.size(), true, bgra, w, h, nullptr, nullptr, ipc_prog, &cancelled);
+    bool ok = hpcm_ipc::client_decode_via_service(
+        blob.data(), blob.size(), true, bgra, w, h, nullptr, nullptr,
+        ipc_prog, &cancelled, progress.cancel_event());
     if (!ok && !cancelled && !progress.is_cancelled()) {
         start_service_bg();
-        progress.update(2, 10, L"Loading neural codec...");
+        progress.update(0, 0, L"Loading neural codec...");
         HpcmFileInfo info = {};
         if (hpcm_probe_memory(blob.data(), blob.size(), &info) != 0) {
             progress.close();
@@ -253,7 +260,7 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
         return 1;
     }
 
-    progress.update(95, 99, L"Opening in Windows Photos...");
+    progress.update(985, 998, L"Opening in Windows Photos...");
 
     // Save instant uncompressed 32-bit BMP into %TEMP%\hpcm_view\<hash>\<stem>.bmp (~15 ms on 13 MP vs ~1,930 ms PNG!)
     // and prune cached previews older than 1 hour.
@@ -307,6 +314,7 @@ int encode_file_with_progress(const std::wstring& in_wpath) {
         L"Compressing " + in_p.filename().wstring() + L" -> " + out_p.filename().wstring(),
         L"Loading image...",
         0,
+        true,
         true);
 
     std::vector<uint8_t> rgb;
@@ -318,7 +326,8 @@ int encode_file_with_progress(const std::wstring& in_wpath) {
         return 1;
     }
     if (progress.is_cancelled()) { progress.close(); return 0; }
-    progress.update(4, 10, L"Starting neural encoder...");
+    progress.set_image_info(w, h, true);
+    progress.update(0, 0, L"Starting neural encoder...");
 
     auto ipc_prog = [&progress](int32_t pct, int32_t cap, const char* stage) -> bool {
         progress.update_utf8(pct, cap, stage);
@@ -327,10 +336,12 @@ int encode_file_with_progress(const std::wstring& in_wpath) {
 
     std::vector<uint8_t> hpcm_bytes;
     bool cancelled = false;
-    bool ok = hpcm_ipc::client_encode_via_service(rgb.data(), w, h, 160, hpcm_bytes, nullptr, nullptr, ipc_prog, &cancelled);
+    bool ok = hpcm_ipc::client_encode_via_service(
+        rgb.data(), w, h, 160, hpcm_bytes, nullptr, nullptr,
+        ipc_prog, &cancelled, progress.cancel_event());
     if (!ok && !cancelled && !progress.is_cancelled()) {
         start_service_bg();
-        progress.update(4, 10, L"Loading neural codec...");
+        progress.update(0, 0, L"Loading neural codec...");
         std::string mp = find_model_for_hash(0);
         if (mp.empty()) {
             progress.close();
@@ -369,7 +380,7 @@ int encode_file_with_progress(const std::wstring& in_wpath) {
         return 1;
     }
 
-    progress.update(97, 99, L"Writing .hpcm file...");
+    progress.update(990, 998, L"Writing .hpcm file...");
     HANDLE hf = CreateFileW(out_p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf == INVALID_HANDLE_VALUE) {
         progress.close();
@@ -406,7 +417,8 @@ int decode_file_with_progress(const std::wstring& in_wpath) {
         L"Decoding " + in_p.filename().wstring() + L" -> " + out_p.filename().wstring(),
         L"Reading compressed image...",
         0,
-        true);
+        true,
+        false);
 
     std::vector<uint8_t> blob;
     HANDLE hf = CreateFileW(in_p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -427,7 +439,13 @@ int decode_file_with_progress(const std::wstring& in_wpath) {
         return 1;
     }
     if (progress.is_cancelled()) { progress.close(); return 0; }
-    progress.update(4, 10, L"Starting neural decoder...");
+    {
+        HpcmFileInfo probe_info = {};
+        if (hpcm_probe_memory(blob.data(), blob.size(), &probe_info) == 0) {
+            progress.set_image_info(probe_info.width, probe_info.height, false);
+        }
+    }
+    progress.update(0, 0, L"Starting neural decoder...");
 
     auto ipc_prog = [&progress](int32_t pct, int32_t cap, const char* stage) -> bool {
         progress.update_utf8(pct, cap, stage);
@@ -437,10 +455,12 @@ int decode_file_with_progress(const std::wstring& in_wpath) {
     std::vector<uint8_t> bgra;
     uint32_t w = 0, h = 0;
     bool cancelled = false;
-    bool ok = hpcm_ipc::client_decode_via_service(blob.data(), blob.size(), true, bgra, w, h, nullptr, nullptr, ipc_prog, &cancelled);
+    bool ok = hpcm_ipc::client_decode_via_service(
+        blob.data(), blob.size(), true, bgra, w, h, nullptr, nullptr,
+        ipc_prog, &cancelled, progress.cancel_event());
     if (!ok && !cancelled && !progress.is_cancelled()) {
         start_service_bg();
-        progress.update(4, 10, L"Loading neural codec...");
+        progress.update(0, 0, L"Loading neural codec...");
         HpcmFileInfo info = {};
         if (hpcm_probe_memory(blob.data(), blob.size(), &info) != 0) {
             progress.close();
@@ -478,7 +498,7 @@ int decode_file_with_progress(const std::wstring& in_wpath) {
         return 1;
     }
 
-    progress.update(94, 99, L"Saving PNG image...");
+    progress.update(980, 998, L"Saving PNG image...");
     std::string werr;
     if (!hpcm::wic_save_png_rgba(hpcm::wide_to_utf8(out_p.wstring()), bgra.data(), w, h, true, werr)) {
         progress.close();
@@ -496,10 +516,12 @@ void post_status(const std::wstring& msg) {
     PostMessageW(g_hwnd, WM_APP_STATUS, 0, (LPARAM)s);
 }
 
-int32_t gui_progress_cb(int32_t pct, int32_t /*cap*/, const char* stage, void* /*ud*/) {
+int32_t gui_progress_cb(int32_t permille, int32_t /*cap*/, const char* stage, void* /*ud*/) {
+    if (permille < 0) return 0;
+    if (stage && stage[0] == '@') return 0;
     wchar_t buf[256];
     std::wstring st = stage ? hpcm::utf8_to_wide(stage) : L"Working...";
-    swprintf_s(buf, L"%d%% - %s", pct, st.c_str());
+    swprintf_s(buf, L"%d%% - %s", permille / 10, st.c_str());
     post_status(buf);
     return 0;
 }
@@ -659,7 +681,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return c;
         };
 
-        mk(L"STATIC", L"HPCM v2.5.1 - Neural Image Codec (CUDA / Vulkan XMX+WMMA / D3D12 + CPU)", 0, 16, 12, 610, 28, 0, true);
+        mk(L"STATIC", L"HPCM v2.5.2 - Neural Image Codec (CUDA / Vulkan XMX+WMMA / D3D12 + CPU)", 0, 16, 12, 610, 28, 0, true);
         mk(L"STATIC", L"Input image or .hpcm (drag & drop supported):", 0, 16, 50, 360, 20, 0);
         g_edIn = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 16, 72, 500, 26, ID_EDIT_INPUT);
         mk(L"BUTTON", L"Browse...", BS_PUSHBUTTON, 526, 71, 90, 28, ID_BTN_BROWSE_IN);
@@ -687,7 +709,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_status = mk(L"STATIC", L"Ready. Rename image.png <-> image.hpcm or double-click to open in Windows Photos.", 0, 16, 410, 600, 22, ID_STATUS);
 
         DragAcceptFiles(hwnd, TRUE);
-        append_log(L"HPCM v2.5.1 ready. Drop any PNG/JPG/WebP or .hpcm file, or rename files directly in Explorer.");
+        append_log(L"HPCM v2.5.2 ready. Drop any PNG/JPG/WebP or .hpcm file, or rename files directly in Explorer.");
         return 0;
     }
     case WM_DROPFILES: {
@@ -833,7 +855,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     RegisterClassExW(&wc);
 
     g_hwnd = CreateWindowExW(
-        0, L"HPCMGuiWindow", L"HPCM v2.5.1 - Neural Image Codec",
+        0, L"HPCMGuiWindow", L"HPCM v2.5.2 - Neural Image Codec",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 650, 480, nullptr, nullptr, hInst, nullptr);
 
