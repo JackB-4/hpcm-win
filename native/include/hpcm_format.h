@@ -74,5 +74,33 @@ static_assert(sizeof(HpcmV2Header) == 88, "HpcmV2Header must be 88 bytes");
 
 static constexpr uint32_t HPCMV2_FLAG_HAS_THUMB = 1u << 0;
 static constexpr uint32_t HPCMV2_FLAG_IS_LARGE  = 1u << 1;
+static constexpr uint32_t HPCMV2_FLAG_TILED     = 1u << 2;
+
+#pragma pack(push, 1)
+// Tiled payload header stored right after HpcmV2Header + thumbnail when HPCMV2_FLAG_TILED is set.
+// Allows encoding/decoding arbitrarily large images (e.g. 531 MP panoramas) at <1.5 GB peak GPU VRAM
+// with smooth feathered overlap across tile boundaries (zero visible seams).
+struct HpcmTileGridHeader {
+    uint32_t grid_cols;
+    uint32_t grid_rows;
+    uint32_t tile_step_w;
+    uint32_t tile_step_h;
+    uint32_t overlap_px;
+    uint32_t reserved;
+};
+static_assert(sizeof(HpcmTileGridHeader) == 24, "HpcmTileGridHeader must be 24 bytes");
+
+struct HpcmTileEntry {
+    uint32_t x0;
+    uint32_t y0;
+    uint32_t w;
+    uint32_t h;
+    uint32_t shape_w;
+    uint32_t shape_h;
+    uint32_t z_len;
+    uint32_t y_len;
+};
+static_assert(sizeof(HpcmTileEntry) == 32, "HpcmTileEntry must be 32 bytes");
+#pragma pack(pop)
 
 } // namespace hpcm

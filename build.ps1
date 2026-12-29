@@ -44,10 +44,19 @@ $cflags      = "/nologo /utf-8 /O2 /Oi /EHsc /std:c++20 /MD /DNDEBUG $inc"
 $cflagsAvx2  = "$cflags /arch:AVX2"
 $cflagsAvx5  = "$cflags /arch:AVX512"
 
-# Compile shared Win32 resource (crisp multi-res Fluent photo icon + ComCtl32 v6 / PerMonitorV2 DPI manifest)
-$resFile = Join-Path $objDir "hpcm_res.res"
-Invoke-MSVC "[1b/6] Compiling Win32 app icon & DPI/Visual-Styles manifest" (
-    "rc /nologo /fo `"$resFile`" `"$native\assets\hpcm_res.rc`""
+# Compile per-binary Win32 resources (VS_VERSION_INFO on all 5 PE binaries + Fluent photo icon + asInvoker/DPI manifest)
+$resCore = Join-Path $objDir "hpcm_core.res"
+$resWic  = Join-Path $objDir "hpcm_wic.res"
+$resSvc  = Join-Path $objDir "hpcm_svc.res"
+$resCli  = Join-Path $objDir "hpcm_cli.res"
+$resGui  = Join-Path $objDir "hpcm_gui.res"
+$verRc   = "$native\assets\hpcm_ver.rc"
+Invoke-MSVC "[1b/6] Compiling Win32 VERSIONINFO, icons & asInvoker manifests" (
+    "rc /nologo /DVER_TARGET=1 /fo `"$resCore`" `"$verRc`" && " +
+    "rc /nologo /DVER_TARGET=2 /fo `"$resWic`" `"$verRc`" && " +
+    "rc /nologo /DVER_TARGET=3 /fo `"$resSvc`" `"$verRc`" && " +
+    "rc /nologo /DVER_TARGET=4 /fo `"$resCli`" `"$verRc`" && " +
+    "rc /nologo /DVER_TARGET=5 /fo `"$resGui`" `"$verRc`""
 )
 
 # 2. Build hpcm_core.dll (Zero-bloat CUDA PTX + Vulkan XMX/WMMA + D3D12 SM6.4 + 5-tier CPU)
@@ -58,29 +67,29 @@ Invoke-MSVC "[2/6] Building hpcm_core.dll" (
     "cl $cflagsAvx2 /DHPCM_CORE_EXPORTS /c `"$native\core\hpcm_cpu.cpp`" `"$native\core\hpcm_cpu_vnni.cpp`" /Fo:`"$objDir\\`" && " +
     "cl $cflagsAvx5 /DHPCM_CORE_EXPORTS /c `"$native\core\hpcm_cpu_avx512.cpp`" /Fo:`"$objDir\\`" && " +
     "link /nologo /DLL /OUT:`"$binDir\hpcm_core.dll`" /IMPLIB:`"$binDir\hpcm_core.lib`" " +
-    "`"$objDir\hpcm_model.obj`" `"$objDir\hpcm_codec.obj`" `"$objDir\hpcm_gpu_cuda.obj`" `"$objDir\hpcm_gpu_vulkan.obj`" `"$objDir\hpcm_gpu_d3d12.obj`" " +
+    "`"$resCore`" `"$objDir\hpcm_model.obj`" `"$objDir\hpcm_codec.obj`" `"$objDir\hpcm_gpu_cuda.obj`" `"$objDir\hpcm_gpu_vulkan.obj`" `"$objDir\hpcm_gpu_d3d12.obj`" " +
     "`"$objDir\hpcm_cpu_sse.obj`" `"$objDir\hpcm_cpu.obj`" `"$objDir\hpcm_cpu_vnni.obj`" `"$objDir\hpcm_cpu_avx512.obj`" " +
-    "ole32.lib oleaut32.lib windowscodecs.lib d3d12.lib dxgi.lib"
+    "ole32.lib oleaut32.lib windowscodecs.lib d3d12.lib dxgi.lib cabinet.lib"
 )
 
 # 3. Build hpcm_wic.dll (Windows Imaging Component IWICBitmapDecoder + Explorer IThumbnailProvider)
 Invoke-MSVC "[3/6] Building hpcm_wic.dll" (
     "cl $cflags /LD `"$native\wic\hpcm_wic.cpp`" " +
-    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_wic.dll`" /link /DEF:`"$native\wic\hpcm_wic.def`" `"$binDir\hpcm_core.lib`" ole32.lib oleaut32.lib windowscodecs.lib advapi32.lib shell32.lib gdi32.lib"
+    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_wic.dll`" /link `"$resWic`" /DEF:`"$native\wic\hpcm_wic.def`" `"$binDir\hpcm_core.lib`" ole32.lib oleaut32.lib windowscodecs.lib advapi32.lib shell32.lib gdi32.lib"
 )
 
-# 4. Build hpcm_svc.exe (Warm background codec service + Rename-to-Convert watcher)
+# 4. Build hpcm_svc.exe (Warm background codec service + opt-in Rename-to-Convert watcher)
 Invoke-MSVC "[4/6] Building hpcm_svc.exe" (
     "cl $cflags `"$native\service\hpcm_svc.cpp`" " +
-    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_svc.exe`" /link /SUBSYSTEM:WINDOWS /MANIFEST:NO `"$resFile`" `"$binDir\hpcm_core.lib`" user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib windowscodecs.lib comctl32.lib"
+    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_svc.exe`" /link /SUBSYSTEM:WINDOWS /MANIFEST:NO `"$resSvc`" `"$binDir\hpcm_core.lib`" user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib advapi32.lib windowscodecs.lib comctl32.lib"
 )
 
 # 5. Build hpcm.exe (CLI + Bench + OTA Updater) & hpcm_gui.exe (Native Win32 GUI + Photos Launcher)
 Invoke-MSVC "[5/6] Building hpcm.exe & hpcm_gui.exe" (
     "cl $cflags `"$native\cli\hpcm_cli.cpp`" " +
-    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm.exe`" /link `"$binDir\hpcm_core.lib`" advapi32.lib ole32.lib oleaut32.lib shell32.lib windowscodecs.lib winhttp.lib && " +
+    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm.exe`" /link /MANIFEST:NO `"$resCli`" `"$binDir\hpcm_core.lib`" advapi32.lib ole32.lib oleaut32.lib shell32.lib windowscodecs.lib winhttp.lib && " +
     "cl $cflags `"$native\gui\hpcm_gui.cpp`" " +
-    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_gui.exe`" /link /SUBSYSTEM:WINDOWS /MANIFEST:NO `"$resFile`" `"$binDir\hpcm_core.lib`" user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib oleaut32.lib windowscodecs.lib advapi32.lib"
+    "/Fo:`"$objDir\\`" /Fe:`"$binDir\hpcm_gui.exe`" /link /SUBSYSTEM:WINDOWS /MANIFEST:NO `"$resGui`" `"$binDir\hpcm_core.lib`" user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib oleaut32.lib windowscodecs.lib advapi32.lib"
 )
 
 # 6. Build MSIX Windows Image Extension package

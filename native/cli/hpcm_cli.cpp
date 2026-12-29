@@ -29,7 +29,7 @@
 
 namespace fs = std::filesystem;
 
-static constexpr const char* HPCM_VERSION = "2.5.3";
+static constexpr const char* HPCM_VERSION = "2.6.0";
 static constexpr const char* GITHUB_OWNER = "JackB-4";
 static constexpr const char* GITHUB_REPO  = "hpcm-win";
 
@@ -109,11 +109,11 @@ bool send_service_cmd(uint32_t cmd, hpcm_ipc::IpcRespHeader& resp, uint32_t flag
 
 bool read_watch_enabled_reg() {
     HKEY hk = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\HPCM", 0, KEY_READ, &hk) != ERROR_SUCCESS) return true;
-    DWORD val = 1, sz = sizeof(val), type = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\HPCM", 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
+    DWORD val = 0, sz = sizeof(val), type = 0;
     LSTATUS st = RegQueryValueExW(hk, L"WatchEnabled", nullptr, &type, (LPBYTE)&val, &sz);
     RegCloseKey(hk);
-    return (st == ERROR_SUCCESS && type == REG_DWORD) ? (val != 0) : true;
+    return (st == ERROR_SUCCESS && type == REG_DWORD) ? (val != 0) : false;
 }
 
 bool set_watch_enabled_reg(bool enable) {
@@ -150,7 +150,7 @@ bool start_service_bg(const std::wstring& extra_args = L"--idle-timeout 300") {
     STARTUPINFOW si = {}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
     std::wstring cmd = L"\"" + svc.wstring() + L"\" " + extra_args;
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
         return false;
     }
     CloseHandle(pi.hThread);
@@ -444,7 +444,7 @@ int main(int argc, char** argv) {
                 Sleep(100);
                 if (send_service_cmd(hpcm_ipc::CMD_PING, resp, 1)) break;
             }
-            printf("Rename-to-convert watcher: ON (watching %%USERPROFILE%%; starts automatically at login).\n");
+            printf("Rename-to-convert watcher: ON (watching Desktop, Downloads, Pictures, Documents; starts at login).\n");
             printf("  Rename any photo.png/.jpg -> photo.hpcm to compress, or photo.hpcm -> photo.png/.jpg to decompress.\n");
             return 0;
         } else if (sub == "off" || sub == "disable") {
@@ -456,10 +456,10 @@ int main(int argc, char** argv) {
         } else {
             bool reg_on = read_watch_enabled_reg();
             bool live = send_service_cmd(hpcm_ipc::CMD_PING, resp, 1);
-            printf("Rename-to-convert watcher: %s\n", reg_on ? "ON" : "OFF");
+            printf("Rename-to-convert watcher: %s\n", reg_on ? "ON" : "OFF (opt-in; run 'hpcm watch on' to enable)");
             if (live) printf("Background service:        Running (%s)\n", resp.device_name);
             else      printf("Background service:        Not running\n");
-            printf("Scope:                     %%USERPROFILE%% (skipping AppData, hidden/dot dirs, Temp, node_modules)\n");
+            printf("Scope (when enabled):      Desktop, Downloads, Pictures, Documents\n");
             return 0;
         }
     }

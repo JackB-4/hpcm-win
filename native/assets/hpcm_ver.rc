@@ -1,0 +1,71 @@
+#include <winresrc.h>
+
+#if VER_TARGET == 1
+  #define VER_FILETYPE_VAL VFT_DLL
+  #define VER_FILEDESC_STR "HPCM Neural Image Codec Engine"
+  #define VER_INTERNAL_STR "hpcm_core"
+  #define VER_ORIGNAME_STR "hpcm_core.dll"
+#elif VER_TARGET == 2
+  #define VER_FILETYPE_VAL VFT_DLL
+  #define VER_FILEDESC_STR "HPCM Windows Imaging Component Codec"
+  #define VER_INTERNAL_STR "hpcm_wic"
+  #define VER_ORIGNAME_STR "hpcm_wic.dll"
+#elif VER_TARGET == 3
+  #define VER_FILETYPE_VAL VFT_APP
+  #define VER_FILEDESC_STR "HPCM Codec Service"
+  #define VER_INTERNAL_STR "hpcm_svc"
+  #define VER_ORIGNAME_STR "hpcm_svc.exe"
+  #define VER_WITH_ICON 1
+  #define VER_WITH_MANIFEST 1
+#elif VER_TARGET == 4
+  #define VER_FILETYPE_VAL VFT_APP
+  #define VER_FILEDESC_STR "HPCM Neural Image Codec CLI"
+  #define VER_INTERNAL_STR "hpcm"
+  #define VER_ORIGNAME_STR "hpcm.exe"
+  #define VER_WITH_ICON 1
+  #define VER_WITH_MANIFEST 1
+#else
+  #define VER_FILETYPE_VAL VFT_APP
+  #define VER_FILEDESC_STR "HPCM Neural Image Viewer & Converter"
+  #define VER_INTERNAL_STR "hpcm_gui"
+  #define VER_ORIGNAME_STR "hpcm_gui.exe"
+  #define VER_WITH_ICON 1
+  #define VER_WITH_MANIFEST 1
+#endif
+
+#ifdef VER_WITH_ICON
+1 ICON "hpcm.ico"
+#endif
+
+#ifdef VER_WITH_MANIFEST
+1 RT_MANIFEST "hpcm_app.manifest"
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     2,6,0,0
+PRODUCTVERSION  2,6,0,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VER_FILETYPE_VAL
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "JackB-4\0"
+            VALUE "FileDescription",  VER_FILEDESC_STR "\0"
+            VALUE "FileVersion",      "2.6.0.0\0"
+            VALUE "InternalName",     VER_INTERNAL_STR "\0"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 JackB-4 (MIT License)\0"
+            VALUE "OriginalFilename", VER_ORIGNAME_STR "\0"
+            VALUE "ProductName",      "HPCM Win\0"
+            VALUE "ProductVersion",   "2.6.0.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

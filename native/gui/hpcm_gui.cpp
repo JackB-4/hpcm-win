@@ -129,7 +129,7 @@ void start_service_bg() {
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
     std::wstring cmd = L"\"" + svc.wstring() + L"\" --idle-timeout 300";
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
@@ -215,6 +215,7 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
     };
 
     std::vector<uint8_t> bgra;
+    uint8_t* raw_pix = nullptr;
     uint32_t w = 0, h = 0;
     bool cancelled = false;
     bool ok = hpcm_ipc::client_decode_via_service(
@@ -238,11 +239,8 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
         HpcmContext* ctx = hpcm_create(mp.c_str(), HPCM_DEVICE_AUTO, 0);
         if (ctx) {
             hpcm_set_progress_callback(ctx, &hpcm::ScopedWindowsProgress::capi_callback, &progress);
-            uint8_t* pix = nullptr;
-            int32_t rc = hpcm_decode_memory(ctx, blob.data(), blob.size(), 1, &pix, &w, &h, nullptr);
-            if (rc == 0 && pix) {
-                bgra.assign(pix, pix + (size_t)w * h * 4);
-                hpcm_free(pix);
+            int32_t rc = hpcm_decode_memory(ctx, blob.data(), blob.size(), 1, &raw_pix, &w, &h, nullptr);
+            if (rc == 0 && raw_pix) {
                 ok = true;
             } else if (rc == -99) {
                 cancelled = true;
@@ -251,10 +249,12 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
         }
     }
     if (cancelled || progress.is_cancelled()) {
+        if (raw_pix) hpcm_free(raw_pix);
         progress.close();
         return 0;
     }
     if (!ok) {
+        if (raw_pix) hpcm_free(raw_pix);
         progress.close();
         MessageBoxW(nullptr, L"Failed to decode .hpcm image.", L"HPCM", MB_ICONERROR);
         return 1;
@@ -287,7 +287,10 @@ int open_hpcm_in_photos_silent(const std::wstring& hpcm_wpath) {
     fs::path out_bmp = sub_dir / (p.stem().wstring() + L".bmp");
 
     std::string werr;
-    if (!hpcm::fast_save_bmp_bgra(hpcm::wide_to_utf8(out_bmp.wstring()), bgra.data(), w, h, werr)) {
+    const uint8_t* bmp_ptr = raw_pix ? raw_pix : bgra.data();
+    bool saved = hpcm::fast_save_bmp_bgra(hpcm::wide_to_utf8(out_bmp.wstring()), bmp_ptr, w, h, werr);
+    if (raw_pix) hpcm_free(raw_pix);
+    if (!saved) {
         progress.close();
         MessageBoxW(nullptr, hpcm::utf8_to_wide(werr).c_str(), L"HPCM", MB_ICONERROR);
         return 1;

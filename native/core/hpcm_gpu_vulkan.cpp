@@ -1920,6 +1920,13 @@ public:
                      tp, (Hy * Wy * 80u + 255u) / 256u);
             dispatch_qlinear(view_of(ctx_out_g_), Hy * Wy, ctx1_, view_of(ctx_next_g_));
         }
+        if (huge_vram) {
+            // common_g_ is no longer needed during Stage 3 -> release immediately to cut peak VRAM ~25%!
+            flush_and_wait();
+            release_vk(common_g_); release_vk(y_s1_g_); release_vk(y_s2_g_);
+            release_vk(yhat_s1_g_); release_vk(yhat_s2_g_);
+            destroy_retired();
+        }
         if (prof.on) { flush_and_wait(); prof.mark("s1+s2+trans"); }
 
         if (oom_) return fail_oom("GPU_OOM: HPCM s1/s2");
@@ -2181,6 +2188,11 @@ public:
             dispatch(p_tr23_, {view_of(ctx_next_g_), view_of(yhat_s2_g_), view_of(common_g_), view_of(ctx_out_g_), view_of(yhat_g_)},
                      tp, (Hy * Wy * 80u + 255u) / 256u);
             dispatch_qlinear(view_of(ctx_out_g_), Hy * Wy, ctx1_, view_of(ctx_next_g_));
+        }
+        if (huge_vram) {
+            flush_and_wait();
+            release_vk(common_g_); release_vk(yhat_s1_g_); release_vk(yhat_s2_g_);
+            destroy_retired();
         }
         if (prof.on) { flush_and_wait(); prof.mark("s1+s2+trans"); }
 

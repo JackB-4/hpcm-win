@@ -95,7 +95,7 @@ void try_spawn_service_async() {
             PROCESS_INFORMATION pi = {};
             std::wstring cmd = L"\"" + svc + L"\" --idle-timeout 300";
             if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
-                               CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+                               0, nullptr, nullptr, &si, &pi)) {
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
                 break;

@@ -196,15 +196,33 @@ inline bool read_response_with_progress(HANDLE hPipe, IpcRespHeader& resp, const
     }
 }
 
-// Create SECURITY_ATTRIBUTES allowing current user + AppContainer (Windows 11 Photos sandbox) access
+// Create least-privilege SECURITY_ATTRIBUTES allowing ONLY the current user + AppContainer
+// (Windows 11 Photos sandbox) Read/Write access — never GENERIC_ALL to all Authenticated Users.
 struct AppContainerSecurity {
     PSECURITY_DESCRIPTOR sd = nullptr;
     SECURITY_ATTRIBUTES sa = {};
     bool valid = false;
 
     AppContainerSecurity() {
-        const wchar_t* sddl = L"D:(A;;GA;;;AU)(A;;GA;;;AC)";
-        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
+        std::wstring sddl = L"D:(A;;GRGW;;;OW)(A;;GRGW;;;AC)";
+        HANDLE hTok = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) {
+            DWORD len = 0;
+            GetTokenInformation(hTok, TokenUser, nullptr, 0, &len);
+            if (len > 0) {
+                std::vector<uint8_t> buf(len);
+                if (GetTokenInformation(hTok, TokenUser, buf.data(), len, &len)) {
+                    auto* tu = reinterpret_cast<const TOKEN_USER*>(buf.data());
+                    LPWSTR sid_str = nullptr;
+                    if (ConvertSidToStringSidW(tu->User.Sid, &sid_str) && sid_str) {
+                        sddl = L"D:(A;;GRGW;;;" + std::wstring(sid_str) + L")(A;;GRGW;;;AC)";
+                        LocalFree(sid_str);
+                    }
+                }
+            }
+            CloseHandle(hTok);
+        }
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
             sa.nLength = sizeof(sa);
             sa.lpSecurityDescriptor = sd;
             sa.bInheritHandle = FALSE;

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    HPCM v2.5 One-Line Installer & Over-The-Air (OTA) Updater for Windows 10/11.
+    HPCM v2.6 One-Line Installer & Over-The-Air (OTA) Updater for Windows 10/11.
 .DESCRIPTION
     Run once to install; run again anytime to update in-place over the air.
     One-liner:
@@ -11,6 +11,7 @@ param(
     [switch]$Force,
     [switch]$SkipModel,
     [switch]$NoMsix,
+    [switch]$Watch,
     [switch]$NoWatch,
     [switch]$NonInteractive,
     [string]$LocalBuildDir = "",
@@ -54,7 +55,7 @@ public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPt
 }
 
 Write-Host ""
-Write-Host "  HPCM v2.5 - Native GPU (CUDA / Vulkan XMX+WMMA / D3D12) & Multi-ISA CPU Neural Image Codec" -ForegroundColor White
+Write-Host "  HPCM v2.6 - Native GPU (CUDA / Vulkan XMX+WMMA / D3D12) & Multi-ISA CPU Neural Image Codec" -ForegroundColor White
 Write-Host "  Install / Over-The-Air Updater" -ForegroundColor DarkGray
 Write-Host ""
 
@@ -71,11 +72,13 @@ $targetTag = ""
 $zipUrl = ""
 $modelUrl = ""
 $modelFileName = $DefaultModelName
+$modelExpectedSha256 = ""
+$modelExpectedSize = 0
 $localZip = ""
 
 if ($LocalBuildDir) {
     $LocalBuildDir = (Resolve-Path $LocalBuildDir).Path
-    $targetTag = "v2.5.3-local"
+    $targetTag = "v2.6.0-local"
     $localZip = Join-Path $LocalBuildDir "hpcm-win-x64.zip"
     if (-not (Test-Path $localZip)) { throw "Local release zip not found: $localZip" }
     Write-Step "Installing from local build: $LocalBuildDir"
@@ -86,16 +89,22 @@ if ($LocalBuildDir) {
     } else {
         "https://api.github.com/repos/$Repo/releases/tags/$Version"
     }
-    $headers = @{ "User-Agent" = "HPCM-Installer/2.5.3"; "Accept" = "application/vnd.github+json" }
+    $headers = @{ "User-Agent" = "HPCM-Installer/2.6.0"; "Accept" = "application/vnd.github+json" }
     $rel = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 30
     $targetTag = [string]$rel.tag_name
     $zipAsset = $rel.assets | Where-Object { $_.name -eq "hpcm-win-x64.zip" } | Select-Object -First 1
     $modelAsset = $rel.assets | Where-Object { $_.name -eq $DefaultModelName } | Select-Object -First 1
     if (-not $zipAsset) { throw "Release $targetTag is missing hpcm-win-x64.zip asset." }
     $zipUrl = $zipAsset.browser_download_url
+    $modelExpectedSha256 = ""
+    $modelExpectedSize = 0
     if ($modelAsset) {
         $modelUrl = $modelAsset.browser_download_url
         $modelFileName = [string]$modelAsset.name
+        if ($modelAsset.size) { $modelExpectedSize = [int64]$modelAsset.size }
+        if ($modelAsset.digest -and ([string]$modelAsset.digest).StartsWith("sha256:", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $modelExpectedSha256 = ([string]$modelAsset.digest).Substring(7).ToLowerInvariant()
+        }
     }
 }
 
@@ -178,9 +187,18 @@ if (-not (Test-Path $UninstPath)) {
     }
 }
 
-# Download or refresh the single default quantized model (HPCM.hpcmq)
+# Download or refresh the single default quantized model (HPCM.hpcmq) ONLY if missing or actually changed!
 $dstDefaultModel = Join-Path $ModelsDir $modelFileName
-$needModel = (-not (Test-Path $dstDefaultModel)) -or ($needBinaryInstall -and ($installedVer -ne $targetTag)) -or $Force
+$needModel = (-not (Test-Path $dstDefaultModel)) -or $Force
+if ((-not $needModel) -and (Test-Path $dstDefaultModel)) {
+    if ($modelExpectedSha256) {
+        $localHash = (Get-FileHash -Path $dstDefaultModel -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($localHash -ne $modelExpectedSha256) { $needModel = $true }
+    } elseif ($modelExpectedSize -gt 0) {
+        $localSize = (Get-Item -Path $dstDefaultModel).Length
+        if ($localSize -ne $modelExpectedSize) { $needModel = $true }
+    }
+}
 if (-not $SkipModel -and $needModel) {
     if ($LocalBuildDir) {
         $searchRoots = @(
@@ -216,7 +234,7 @@ if (-not $SkipModel -and $needModel) {
         }
     }
 } else {
-    Write-Ok "Model ready: $modelFileName"
+    Write-Ok "Model already up to date: $modelFileName (skipped download)"
 }
 
 # Grant ALL APPLICATION PACKAGES (Windows 11 Photos AppContainer sandbox) Read & Execute access!
@@ -233,7 +251,7 @@ New-Item -Path "HKCU:\Software\HPCM" -Force | Out-Null
 Set-ItemProperty -Path "HKCU:\Software\HPCM" -Name "ModelsDir"    -Value $ModelsDir
 Set-ItemProperty -Path "HKCU:\Software\HPCM" -Name "InstallDir"   -Value $InstallRoot
 Set-ItemProperty -Path "HKCU:\Software\HPCM" -Name "Version"      -Value $targetTag
-$watchVal = if ($NoWatch) { 0 } else { 1 }
+$watchVal = if ($Watch -and (-not $NoWatch)) { 1 } else { 0 }
 Set-ItemProperty -Path "HKCU:\Software\HPCM" -Name "WatchEnabled" -Type DWord -Value $watchVal
 
 # Add bin dir to User PATH (idempotent, case-insensitive)
@@ -417,15 +435,15 @@ if ($regProc.ExitCode -eq 0) {
     Write-Warn "regsvr32 returned exit code $($regProc.ExitCode)"
 }
 
-# Configure Rename-to-Convert login auto-start (HKCU\...\Run\HPCMService)
+# Configure optional Rename-to-Convert login auto-start (opt-in OFF by default to stay clean with Windows Security)
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-if (-not $NoWatch) {
+if ($Watch -and (-not $NoWatch)) {
     New-Item -Path $runKey -Force | Out-Null
     Set-ItemProperty -Path $runKey -Name "HPCMService" -Value "`"$svcExe`" --idle-timeout 300 --lazy"
-    Write-Ok "Enabled automatic rename-to-convert (photo.png <-> photo.hpcm across %USERPROFILE%)"
+    Write-Ok "Enabled opt-in rename-to-convert (Desktop, Downloads, Pictures, Documents)"
 } else {
     Remove-ItemProperty -Path $runKey -Name "HPCMService" -ErrorAction SilentlyContinue
-    Write-Ok "Rename-to-convert watcher disabled (-NoWatch; enable anytime with 'hpcm watch on')"
+    Write-Ok "Rename-to-convert watcher is OFF by default (enable anytime with 'hpcm watch on')"
 }
 
 # Register Windows Settings -> Apps -> Installed apps (Add/Remove Programs) entry
@@ -459,28 +477,26 @@ try {
     $sc.TargetPath = $guiExe
     $sc.IconLocation = "$guiExe,0"
     $sc.WorkingDirectory = $BinDir
-    $sc.Description = "HPCM v2.5 Neural Image Codec"
+    $sc.Description = "HPCM v2.6 Neural Image Codec"
     $sc.Save()
     Write-Ok "Created Start Menu shortcut (HPCM)"
 } catch {}
 
-# Start background service (with rename-to-convert watcher active in standby / 0 MB VRAM)
-if (Test-Path $svcExe) {
+# Only pre-start background service if user opted in with -Watch (otherwise starts cleanly on demand!)
+if (($Watch -and (-not $NoWatch)) -and (Test-Path $svcExe)) {
     try {
-        if (-not $NoWatch) {
-            Start-Process -FilePath $svcExe -ArgumentList "--idle-timeout", "300", "--lazy" -WindowStyle Hidden
-        } else {
-            & $hpcmExe service start | Out-Null
-        }
+        Start-Process -FilePath $svcExe -ArgumentList "--idle-timeout", "300", "--lazy"
     } catch {}
 }
 
 Write-Host ""
 Write-Host "  Done! HPCM $targetTag is installed (default model: $modelFileName)." -ForegroundColor Green
 Write-Host "  - Double-click any .hpcm file to open directly in Windows Photos" -ForegroundColor Gray
-if (-not $NoWatch) {
-    Write-Host "  - Rename any photo.png/.jpg -> photo.hpcm to compress (or .hpcm -> .png/.jpg to decompress!)" -ForegroundColor Gray
-    Write-Host "  - Toggle rename-to-convert anytime with:  hpcm watch on | off | status" -ForegroundColor Gray
+Write-Host "  - Right-click any image -> Compress to .hpcm (GPU-accelerated, supports 500+ MP panoramas!)" -ForegroundColor Gray
+if ($Watch -and (-not $NoWatch)) {
+    Write-Host "  - Rename-to-convert ON (Desktop, Downloads, Pictures, Documents); toggle with 'hpcm watch off'" -ForegroundColor Gray
+} else {
+    Write-Host "  - Optional rename-to-convert (photo.png <-> photo.hpcm): run 'hpcm watch on' anytime" -ForegroundColor Gray
 }
 Write-Host "  - Benchmark your GPU/CPU with:            hpcm bench" -ForegroundColor Gray
 Write-Host "  - Update anytime with:                    hpcm update   (or re-run this one-liner)" -ForegroundColor Gray

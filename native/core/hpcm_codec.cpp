@@ -5,7 +5,10 @@
 #include "../include/hpcm_capi.h"
 #include "../include/hpcm_engine.h"
 #include "../include/hpcm_wic_io.h"
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -51,6 +54,60 @@ void attach_progress(hpcm::HpcmBackend& backend, HpcmProgressFn fn, void* ud) {
         });
     } else {
         backend.set_progress_cb(nullptr);
+    }
+}
+
+static constexpr uint64_t GRID_TILE_TRIGGER_PX  = 20000000ull; // >20 MP
+static constexpr uint32_t GRID_TILE_TRIGGER_DIM = 8192u;       // or >8192 px on either side
+static constexpr uint32_t GRID_TILE_MAX_STEP    = 3584u;       // + 2*32 overlap <= 3648 (pads to <=3840, <1.4 GB VRAM!)
+static constexpr uint32_t GRID_TILE_OVERLAP     = 32u;         // 64px feathered blend band across every shared edge
+
+bool should_use_grid_tiling(uint32_t w, uint32_t h, uint32_t& out_max_step) {
+    if (std::getenv("HPCM_NO_GRID_TILE")) return false;
+    if (const char* f = std::getenv("HPCM_FORCE_GRID_TILE")) {
+        int v = std::atoi(f);
+        out_max_step = (v >= 256 && v <= 4096) ? (uint32_t)v : 512u;
+        return (w > out_max_step || h > out_max_step);
+    }
+    out_max_step = GRID_TILE_MAX_STEP;
+    return ((uint64_t)w * h > GRID_TILE_TRIGGER_PX) || (w > GRID_TILE_TRIGGER_DIM) || (h > GRID_TILE_TRIGGER_DIM);
+}
+
+void compute_grid_layout(uint32_t w, uint32_t h, uint32_t max_step,
+                         uint32_t& cols, uint32_t& rows, uint32_t& ov) {
+    cols = std::max(1u, (w + max_step - 1u) / max_step);
+    rows = std::max(1u, (h + max_step - 1u) / max_step);
+    ov = GRID_TILE_OVERLAP;
+    if (cols > 1u) ov = std::min(ov, std::max(0u, (w / cols) / 4u));
+    if (rows > 1u) ov = std::min(ov, std::max(0u, (h / rows) / 4u));
+}
+
+void attach_tile_progress(hpcm::HpcmBackend& backend, HpcmProgressFn fn, void* ud,
+                          uint32_t tile_idx, uint32_t tile_count, bool is_encode) {
+    if (!fn) {
+        backend.set_progress_cb(nullptr);
+        return;
+    }
+    backend.set_progress_cb([fn, ud, tile_idx, tile_count, is_encode](int32_t pct, int32_t cap, const char* stage) -> bool {
+        if (pct < 0 && cap < 0) return fn(-1, -1, nullptr, ud) == 0;
+        if (stage && stage[0] == '@') return true; // Suppress per-tile @DEV/@DIM overrides
+        int32_t p = std::clamp(pct, 0, 1000);
+        int32_t c = std::clamp(cap, p, 1000);
+        int32_t g_pm  = 1 + (int32_t)(((uint64_t)tile_idx * 979ull + ((uint64_t)p * 979ull) / 1000ull) / tile_count);
+        int32_t g_cap = 1 + (int32_t)(((uint64_t)tile_idx * 979ull + ((uint64_t)c * 979ull) / 1000ull) / tile_count);
+        g_pm  = std::clamp(g_pm,  1, 980);
+        g_cap = std::clamp(g_cap, g_pm, 980);
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "%s tile %u of %u...",
+                      is_encode ? "Encoding" : "Decoding", tile_idx + 1u, tile_count);
+        return fn(g_pm, g_cap, lbl, ud) == 0;
+    });
+}
+
+void blend_rgba_row(uint8_t* dst, const uint8_t* src, size_t nbytes, uint32_t alpha_256) {
+    uint32_t inv = 256u - alpha_256;
+    for (size_t i = 0; i < nbytes; ++i) {
+        dst[i] = (uint8_t)((dst[i] * inv + src[i] * alpha_256 + 128u) >> 8);
     }
 }
 
@@ -319,40 +376,160 @@ HPCM_API int32_t hpcm_encode_rgb(
         }
     }
     hpcm::EncodedStreams streams;
+    std::vector<uint8_t> tiled_payload;
+    uint32_t tiled_cols = 0, tiled_rows = 0;
+    uint32_t tiled_z_sum = 0, tiled_y_sum = 0;
+    uint32_t max_step = GRID_TILE_MAX_STEP;
+    const bool use_tiled = should_use_grid_tiling(width, height, max_step);
+
     std::string err;
     bool used_gpu = ctx->backend->is_gpu();
     std::string used_dev = ctx->device_name;
     try {
-        bool ok = ctx->backend->encode(rgb, width, height, stride_bytes, streams, err);
-        if (!ok && can_fallback_to_cpu(ctx) && is_gpu_oom_error(err)) {
-            if (ctx->backend->has_progress_cb()) {
-                if (!ctx->backend->notify_progress(0, 0, "@RESET:Exceeds GPU VRAM - continuing on CPU...")) {
-                    set_err("Cancelled by user");
-                    return -99;
+        bool ok = true;
+        if (use_tiled) {
+            uint32_t cols = 1u, rows = 1u, ov = 0u;
+            compute_grid_layout(width, height, max_step, cols, rows, ov);
+            uint32_t num_tiles = cols * rows;
+            tiled_cols = cols;
+            tiled_rows = rows;
+
+            std::vector<hpcm::HpcmTileEntry> entries(num_tiles);
+            std::vector<std::vector<uint8_t>> tile_zs(num_tiles);
+            std::vector<std::vector<uint8_t>> tile_ys(num_tiles);
+            std::vector<uint8_t> tile_rgb;
+
+            std::unique_ptr<hpcm::HpcmModel> fb_cpu_model;
+            std::unique_ptr<hpcm::HpcmBackend> fb_cpu_backend;
+            hpcm::HpcmBackend* active_be = ctx->backend.get();
+
+            for (uint32_t r = 0; r < rows && ok; ++r) {
+                uint32_t iy0 = (uint32_t)(((uint64_t)r * height) / rows);
+                uint32_t iy1 = (uint32_t)(((uint64_t)(r + 1u) * height) / rows);
+                uint32_t y0 = (r > 0u) ? (iy0 - ov) : 0u;
+                uint32_t y1 = (r + 1u < rows) ? (iy1 + ov) : height;
+                uint32_t th = y1 - y0;
+
+                for (uint32_t c = 0; c < cols && ok; ++c) {
+                    uint32_t ti = r * cols + c;
+                    uint32_t ix0 = (uint32_t)(((uint64_t)c * width) / cols);
+                    uint32_t ix1 = (uint32_t)(((uint64_t)(c + 1u) * width) / cols);
+                    uint32_t x0 = (c > 0u) ? (ix0 - ov) : 0u;
+                    uint32_t x1 = (c + 1u < cols) ? (ix1 + ov) : width;
+                    uint32_t tw = x1 - x0;
+
+                    tile_rgb.resize((size_t)tw * th * 3u);
+                    for (uint32_t ty = 0; ty < th; ++ty) {
+                        std::memcpy(tile_rgb.data() + (size_t)ty * tw * 3u,
+                                    rgb + (size_t)(y0 + ty) * stride_bytes + (size_t)x0 * 3u,
+                                    (size_t)tw * 3u);
+                    }
+
+                    hpcm::EncodedStreams ts;
+                    attach_tile_progress(*active_be, ctx->prog_fn, ctx->prog_ud, ti, num_tiles, true);
+                    ok = active_be->encode(tile_rgb.data(), tw, th, tw * 3u, ts, err);
+                    if (!ok && active_be == ctx->backend.get() && can_fallback_to_cpu(ctx) && is_gpu_oom_error(err)) {
+                        fb_cpu_model = std::make_unique<hpcm::HpcmModel>();
+                        std::string load_err;
+                        if (!fb_cpu_model->load(ctx->model_path, true, load_err)) {
+                            err = err + " (CPU fallback load failed: " + load_err + ")";
+                            break;
+                        }
+                        fb_cpu_backend = hpcm::create_cpu_backend(*fb_cpu_model, ctx->num_threads);
+                        active_be = fb_cpu_backend.get();
+                        used_gpu = false;
+                        used_dev = active_be->device_name() + " (VRAM fallback)";
+                        if (ctx->prog_fn) {
+                            std::string dev_tag = "@DEV:" + used_dev;
+                            if (ctx->prog_fn(0, 0, dev_tag.c_str(), ctx->prog_ud) != 0) {
+                                err = "Cancelled by user"; ok = false; break;
+                            }
+                        }
+                        attach_tile_progress(*active_be, ctx->prog_fn, ctx->prog_ud, ti, num_tiles, true);
+                        err.clear();
+                        ts = {};
+                        ok = active_be->encode(tile_rgb.data(), tw, th, tw * 3u, ts, err);
+                    }
+                    if (!ok) break;
+
+                    entries[ti] = {x0, y0, tw, th, ts.shape_w, ts.shape_h,
+                                   (uint32_t)ts.z_stream.size(), (uint32_t)ts.y_stream.size()};
+                    tiled_z_sum += entries[ti].z_len;
+                    tiled_y_sum += entries[ti].y_len;
+                    tile_zs[ti] = std::move(ts.z_stream);
+                    tile_ys[ti] = std::move(ts.y_stream);
                 }
             }
-            hpcm::HpcmModel cpu_model;
-            std::string load_err;
-            if (!cpu_model.load(ctx->model_path, true, load_err)) {
-                set_err(err + " (CPU fallback load failed: " + load_err + ")");
-                return -2;
-            }
-            auto cpu = hpcm::create_cpu_backend(cpu_model, ctx->num_threads);
-            attach_progress(*cpu, ctx->prog_fn, ctx->prog_ud);
-            std::string fb_dev = cpu->device_name() + " (VRAM fallback)";
-            if (cpu->has_progress_cb()) {
-                std::string dev_tag = "@DEV:" + fb_dev;
-                if (!cpu->notify_progress(0, 0, dev_tag.c_str())) {
-                    set_err("Cancelled by user");
-                    return -99;
-                }
-            }
-            err.clear();
-            streams = {};
-            ok = cpu->encode(rgb, width, height, stride_bytes, streams, err);
+            attach_progress(*ctx->backend, ctx->prog_fn, ctx->prog_ud);
+
             if (ok) {
-                used_gpu = false;
-                used_dev = std::move(fb_dev);
+                hpcm::HpcmTileGridHeader gh = {};
+                gh.grid_cols   = cols;
+                gh.grid_rows   = rows;
+                gh.tile_step_w = (width + cols - 1u) / cols;
+                gh.tile_step_h = (height + rows - 1u) / rows;
+                gh.overlap_px  = ov;
+                gh.reserved    = 0u;
+
+                size_t payload_bytes = sizeof(gh) + (size_t)num_tiles * sizeof(hpcm::HpcmTileEntry);
+                for (uint32_t ti = 0; ti < num_tiles; ++ti) {
+                    payload_bytes += tile_zs[ti].size() + tile_ys[ti].size();
+                }
+                if (payload_bytes > 0xFFFFFFFFull) {
+                    ok = false;
+                    err = "Encoded tiled bitstream exceeds 4 GiB container limit";
+                } else {
+                    tiled_payload.resize(payload_bytes);
+                    size_t poff = 0;
+                    std::memcpy(tiled_payload.data() + poff, &gh, sizeof(gh)); poff += sizeof(gh);
+                    std::memcpy(tiled_payload.data() + poff, entries.data(), (size_t)num_tiles * sizeof(hpcm::HpcmTileEntry));
+                    poff += (size_t)num_tiles * sizeof(hpcm::HpcmTileEntry);
+                    for (uint32_t ti = 0; ti < num_tiles; ++ti) {
+                        if (!tile_zs[ti].empty()) {
+                            std::memcpy(tiled_payload.data() + poff, tile_zs[ti].data(), tile_zs[ti].size());
+                            poff += tile_zs[ti].size();
+                        }
+                        if (!tile_ys[ti].empty()) {
+                            std::memcpy(tiled_payload.data() + poff, tile_ys[ti].data(), tile_ys[ti].size());
+                            poff += tile_ys[ti].size();
+                        }
+                    }
+                    streams.pad_w = width;
+                    streams.pad_h = height;
+                }
+            }
+        } else {
+            ok = ctx->backend->encode(rgb, width, height, stride_bytes, streams, err);
+            if (!ok && can_fallback_to_cpu(ctx) && is_gpu_oom_error(err)) {
+                if (ctx->backend->has_progress_cb()) {
+                    if (!ctx->backend->notify_progress(0, 0, "@RESET:Exceeds GPU VRAM - continuing on CPU...")) {
+                        set_err("Cancelled by user");
+                        return -99;
+                    }
+                }
+                hpcm::HpcmModel cpu_model;
+                std::string load_err;
+                if (!cpu_model.load(ctx->model_path, true, load_err)) {
+                    set_err(err + " (CPU fallback load failed: " + load_err + ")");
+                    return -2;
+                }
+                auto cpu = hpcm::create_cpu_backend(cpu_model, ctx->num_threads);
+                attach_progress(*cpu, ctx->prog_fn, ctx->prog_ud);
+                std::string fb_dev = cpu->device_name() + " (VRAM fallback)";
+                if (cpu->has_progress_cb()) {
+                    std::string dev_tag = "@DEV:" + fb_dev;
+                    if (!cpu->notify_progress(0, 0, dev_tag.c_str())) {
+                        set_err("Cancelled by user");
+                        return -99;
+                    }
+                }
+                err.clear();
+                streams = {};
+                ok = cpu->encode(rgb, width, height, stride_bytes, streams, err);
+                if (ok) {
+                    used_gpu = false;
+                    used_dev = std::move(fb_dev);
+                }
             }
         }
         if (!ok) {
@@ -360,6 +537,7 @@ HPCM_API int32_t hpcm_encode_rgb(
             return (err == "Cancelled by user") ? -99 : -2;
         }
     } catch (const std::bad_alloc&) {
+        attach_progress(*ctx->backend, ctx->prog_fn, ctx->prog_ud);
         set_err("Out of system memory (image exceeds available RAM)");
         return -3;
     }
@@ -378,27 +556,45 @@ HPCM_API int32_t hpcm_encode_rgb(
     h.header_size = sizeof(hpcm::HpcmV2Header);
     h.orig_w = width;
     h.orig_h = height;
-    h.shape_h = streams.shape_h;
-    h.shape_w = streams.shape_w;
     h.flags = (thumb.empty() ? 0u : hpcm::HPCMV2_FLAG_HAS_THUMB) |
-              (ctx->model.hdr.model_type == hpcm::MODEL_HPCM_LARGE ? hpcm::HPCMV2_FLAG_IS_LARGE : 0u);
+              (ctx->model.hdr.model_type == hpcm::MODEL_HPCM_LARGE ? hpcm::HPCMV2_FLAG_IS_LARGE : 0u) |
+              (use_tiled ? hpcm::HPCMV2_FLAG_TILED : 0u);
     h.model_hash = ctx->model.hdr.model_hash;
     h.thumb_len = (uint32_t)thumb.size();
-    h.z_len = (uint32_t)streams.z_stream.size();
-    h.y_len = (uint32_t)streams.y_stream.size();
-    uint32_t crc = crc32_compute(streams.z_stream.data(), streams.z_stream.size());
-    crc = crc32_compute(streams.y_stream.data(), streams.y_stream.size(), crc);
-    h.crc32 = crc ^ 0xFFFFFFFFu;
     std::strncpy(h.model_name, ctx->model.hdr.model_name, sizeof(h.model_name) - 1);
 
-    size_t total = h.header_size + thumb.size() + streams.z_stream.size() + streams.y_stream.size();
-    uint8_t* buf = (uint8_t*)std::malloc(total);
-    if (!buf) { set_err("Out of memory"); return -3; }
-    size_t off = 0;
-    std::memcpy(buf + off, &h, sizeof(h)); off += sizeof(h);
-    if (!thumb.empty()) { std::memcpy(buf + off, thumb.data(), thumb.size()); off += thumb.size(); }
-    if (!streams.z_stream.empty()) { std::memcpy(buf + off, streams.z_stream.data(), streams.z_stream.size()); off += streams.z_stream.size(); }
-    if (!streams.y_stream.empty()) { std::memcpy(buf + off, streams.y_stream.data(), streams.y_stream.size()); off += streams.y_stream.size(); }
+    size_t total = 0;
+    uint8_t* buf = nullptr;
+    if (use_tiled) {
+        h.shape_w = tiled_cols;
+        h.shape_h = tiled_rows;
+        h.z_len   = 0u;
+        h.y_len   = (uint32_t)tiled_payload.size();
+        h.crc32   = crc32_compute(tiled_payload.data(), tiled_payload.size()) ^ 0xFFFFFFFFu;
+        total = h.header_size + thumb.size() + tiled_payload.size();
+        buf = (uint8_t*)std::malloc(total);
+        if (!buf) { set_err("Out of memory"); return -3; }
+        size_t off = 0;
+        std::memcpy(buf + off, &h, sizeof(h)); off += sizeof(h);
+        if (!thumb.empty()) { std::memcpy(buf + off, thumb.data(), thumb.size()); off += thumb.size(); }
+        std::memcpy(buf + off, tiled_payload.data(), tiled_payload.size());
+    } else {
+        h.shape_h = streams.shape_h;
+        h.shape_w = streams.shape_w;
+        h.z_len = (uint32_t)streams.z_stream.size();
+        h.y_len = (uint32_t)streams.y_stream.size();
+        uint32_t crc = crc32_compute(streams.z_stream.data(), streams.z_stream.size());
+        crc = crc32_compute(streams.y_stream.data(), streams.y_stream.size(), crc);
+        h.crc32 = crc ^ 0xFFFFFFFFu;
+        total = h.header_size + thumb.size() + streams.z_stream.size() + streams.y_stream.size();
+        buf = (uint8_t*)std::malloc(total);
+        if (!buf) { set_err("Out of memory"); return -3; }
+        size_t off = 0;
+        std::memcpy(buf + off, &h, sizeof(h)); off += sizeof(h);
+        if (!thumb.empty()) { std::memcpy(buf + off, thumb.data(), thumb.size()); off += thumb.size(); }
+        if (!streams.z_stream.empty()) { std::memcpy(buf + off, streams.z_stream.data(), streams.z_stream.size()); off += streams.z_stream.size(); }
+        if (!streams.y_stream.empty()) { std::memcpy(buf + off, streams.y_stream.data(), streams.y_stream.size()); off += streams.y_stream.size(); }
+    }
 
     double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
     *out_buf = buf;
@@ -410,8 +606,8 @@ HPCM_API int32_t hpcm_encode_rgb(
         out_stats->height = height;
         out_stats->pad_w = streams.pad_w;
         out_stats->pad_h = streams.pad_h;
-        out_stats->y_bytes = h.y_len;
-        out_stats->z_bytes = h.z_len;
+        out_stats->y_bytes = use_tiled ? tiled_y_sum : h.y_len;
+        out_stats->z_bytes = use_tiled ? tiled_z_sum : h.z_len;
         out_stats->thumb_bytes = h.thumb_len;
         out_stats->total_bytes = (uint32_t)total;
         out_stats->elapsed_ms = ms;
@@ -465,55 +661,199 @@ HPCM_API int32_t hpcm_decode_memory(
         }
     }
     std::vector<uint8_t> rgba;
+    uint8_t* direct_pix = nullptr;
     std::string err;
     bool used_gpu = ctx->backend->is_gpu();
     std::string used_dev = ctx->device_name;
+    const bool is_tiled = (h.flags & hpcm::HPCMV2_FLAG_TILED) != 0u;
     try {
-        bool ok = ctx->backend->decode(z_ptr, h.z_len, y_ptr, h.y_len, h.orig_w, h.orig_h, h.shape_w, h.shape_h, output_bgra != 0, rgba, err);
-        if (!ok && can_fallback_to_cpu(ctx) && is_gpu_oom_error(err)) {
-            if (ctx->backend->has_progress_cb()) {
-                if (!ctx->backend->notify_progress(0, 0, "@RESET:Exceeds GPU VRAM - continuing on CPU...")) {
-                    set_err("Cancelled by user");
-                    return -99;
+        bool ok = true;
+        if (is_tiled) {
+            if (h.y_len < sizeof(hpcm::HpcmTileGridHeader)) {
+                set_err("Corrupted tiled .hpcm header");
+                return -3;
+            }
+            hpcm::HpcmTileGridHeader gh = {};
+            std::memcpy(&gh, y_ptr, sizeof(gh));
+            if (gh.grid_cols == 0u || gh.grid_rows == 0u ||
+                (uint64_t)gh.grid_cols * gh.grid_rows > 65536ull) {
+                set_err("Invalid tiled .hpcm grid dimensions");
+                return -3;
+            }
+            uint32_t num_tiles = gh.grid_cols * gh.grid_rows;
+            size_t table_bytes = sizeof(gh) + (size_t)num_tiles * sizeof(hpcm::HpcmTileEntry);
+            if (table_bytes > h.y_len) {
+                set_err("Truncated tiled .hpcm table");
+                return -3;
+            }
+            std::vector<hpcm::HpcmTileEntry> entries(num_tiles);
+            std::memcpy(entries.data(), y_ptr + sizeof(gh), (size_t)num_tiles * sizeof(hpcm::HpcmTileEntry));
+
+            std::vector<size_t> tile_z_off(num_tiles), tile_y_off(num_tiles);
+            size_t cur = table_bytes;
+            for (uint32_t ti = 0; ti < num_tiles; ++ti) {
+                const auto& te = entries[ti];
+                if (te.w == 0u || te.h == 0u ||
+                    (uint64_t)te.x0 + te.w > h.orig_w ||
+                    (uint64_t)te.y0 + te.h > h.orig_h ||
+                    cur + (uint64_t)te.z_len + te.y_len > h.y_len) {
+                    set_err("Corrupted tiled .hpcm tile entry");
+                    return -3;
+                }
+                tile_z_off[ti] = cur; cur += te.z_len;
+                tile_y_off[ti] = cur; cur += te.y_len;
+            }
+
+            uint32_t ov = gh.overlap_px;
+            uint64_t out_bytes = (uint64_t)h.orig_w * (uint64_t)h.orig_h * 4ull;
+            direct_pix = (uint8_t*)std::malloc((size_t)out_bytes);
+            if (!direct_pix) {
+                set_err("Out of system memory (image exceeds available RAM)");
+                return -6;
+            }
+            std::vector<uint8_t> prev_seam_row;
+            if (gh.grid_rows > 1u && ov > 0u) {
+                prev_seam_row.resize((size_t)(2u * ov) * h.orig_w * 4u);
+            }
+            std::vector<uint8_t> tile_rgba;
+
+            std::unique_ptr<hpcm::HpcmModel> fb_cpu_model;
+            std::unique_ptr<hpcm::HpcmBackend> fb_cpu_backend;
+            hpcm::HpcmBackend* active_be = ctx->backend.get();
+
+            for (uint32_t r = 0; r < gh.grid_rows && ok; ++r) {
+                uint32_t iy0 = (uint32_t)(((uint64_t)r * h.orig_h) / gh.grid_rows);
+                uint32_t top_ov_h = (r > 0u && ov > 0u && iy0 >= ov && iy0 + ov <= h.orig_h) ? (2u * ov) : 0u;
+                uint32_t top_ov_y0 = top_ov_h ? (iy0 - ov) : 0u;
+                if (top_ov_h > 0u) {
+                    std::memcpy(prev_seam_row.data(),
+                                direct_pix + (size_t)top_ov_y0 * h.orig_w * 4u,
+                                (size_t)top_ov_h * h.orig_w * 4u);
+                }
+
+                for (uint32_t c = 0; c < gh.grid_cols && ok; ++c) {
+                    uint32_t ti = r * gh.grid_cols + c;
+                    const auto& te = entries[ti];
+                    tile_rgba.clear();
+                    attach_tile_progress(*active_be, ctx->prog_fn, ctx->prog_ud, ti, num_tiles, false);
+                    ok = active_be->decode(y_ptr + tile_z_off[ti], te.z_len,
+                                           y_ptr + tile_y_off[ti], te.y_len,
+                                           te.w, te.h, te.shape_w, te.shape_h,
+                                           output_bgra != 0, tile_rgba, err);
+                    if (!ok && active_be == ctx->backend.get() && can_fallback_to_cpu(ctx) && is_gpu_oom_error(err)) {
+                        fb_cpu_model = std::make_unique<hpcm::HpcmModel>();
+                        std::string load_err;
+                        if (!fb_cpu_model->load(ctx->model_path, true, load_err)) {
+                            err = err + " (CPU fallback load failed: " + load_err + ")";
+                            break;
+                        }
+                        fb_cpu_backend = hpcm::create_cpu_backend(*fb_cpu_model, ctx->num_threads);
+                        active_be = fb_cpu_backend.get();
+                        used_gpu = false;
+                        used_dev = active_be->device_name() + " (VRAM fallback)";
+                        if (ctx->prog_fn) {
+                            std::string dev_tag = "@DEV:" + used_dev;
+                            if (ctx->prog_fn(0, 0, dev_tag.c_str(), ctx->prog_ud) != 0) {
+                                err = "Cancelled by user"; ok = false; break;
+                            }
+                        }
+                        attach_tile_progress(*active_be, ctx->prog_fn, ctx->prog_ud, ti, num_tiles, false);
+                        err.clear();
+                        tile_rgba.clear();
+                        ok = active_be->decode(y_ptr + tile_z_off[ti], te.z_len,
+                                               y_ptr + tile_y_off[ti], te.y_len,
+                                               te.w, te.h, te.shape_w, te.shape_h,
+                                               output_bgra != 0, tile_rgba, err);
+                    }
+                    if (!ok) break;
+
+                    uint32_t left_blend_w = (c > 0u && ov > 0u) ? std::min(te.w, 2u * ov) : 0u;
+                    for (uint32_t ty = 0; ty < te.h; ++ty) {
+                        uint8_t* dst_row = direct_pix + ((size_t)(te.y0 + ty) * h.orig_w + te.x0) * 4u;
+                        const uint8_t* src_row = tile_rgba.data() + (size_t)ty * te.w * 4u;
+                        for (uint32_t lx = 0; lx < left_blend_w; ++lx) {
+                            uint32_t a = (uint32_t)std::lround(((double)lx + 0.5) * 256.0 / (double)(2u * ov));
+                            uint32_t ia = 256u - a;
+                            size_t px = (size_t)lx * 4u;
+                            dst_row[px + 0] = (uint8_t)((dst_row[px + 0] * ia + src_row[px + 0] * a + 128u) >> 8);
+                            dst_row[px + 1] = (uint8_t)((dst_row[px + 1] * ia + src_row[px + 1] * a + 128u) >> 8);
+                            dst_row[px + 2] = (uint8_t)((dst_row[px + 2] * ia + src_row[px + 2] * a + 128u) >> 8);
+                            dst_row[px + 3] = 255u;
+                        }
+                        if (te.w > left_blend_w) {
+                            std::memcpy(dst_row + (size_t)left_blend_w * 4u,
+                                        src_row + (size_t)left_blend_w * 4u,
+                                        (size_t)(te.w - left_blend_w) * 4u);
+                        }
+                    }
+                }
+
+                if (ok && top_ov_h > 0u) {
+                    for (uint32_t ly = 0; ly < top_ov_h; ++ly) {
+                        uint32_t a = (uint32_t)std::lround(((double)ly + 0.5) * 256.0 / (double)top_ov_h);
+                        uint8_t* cur_row = direct_pix + (size_t)(top_ov_y0 + ly) * h.orig_w * 4u;
+                        const uint8_t* prev_row = prev_seam_row.data() + (size_t)ly * h.orig_w * 4u;
+                        blend_rgba_row(cur_row, prev_row, (size_t)h.orig_w * 4u, 256u - a);
+                    }
                 }
             }
-            hpcm::HpcmModel cpu_model;
-            std::string load_err;
-            if (!cpu_model.load(ctx->model_path, true, load_err)) {
-                set_err(err + " (CPU fallback load failed: " + load_err + ")");
-                return -5;
+            attach_progress(*ctx->backend, ctx->prog_fn, ctx->prog_ud);
+            if (ok && ctx->backend->has_progress_cb()) {
+                ctx->backend->notify_progress(980, 995, "Saving decoded image...");
             }
-            auto cpu = hpcm::create_cpu_backend(cpu_model, ctx->num_threads);
-            attach_progress(*cpu, ctx->prog_fn, ctx->prog_ud);
-            std::string fb_dev = cpu->device_name() + " (VRAM fallback)";
-            if (cpu->has_progress_cb()) {
-                std::string dev_tag = "@DEV:" + fb_dev;
-                if (!cpu->notify_progress(0, 0, dev_tag.c_str())) {
-                    set_err("Cancelled by user");
-                    return -99;
+        } else {
+            ok = ctx->backend->decode(z_ptr, h.z_len, y_ptr, h.y_len, h.orig_w, h.orig_h, h.shape_w, h.shape_h, output_bgra != 0, rgba, err);
+            if (!ok && can_fallback_to_cpu(ctx) && is_gpu_oom_error(err)) {
+                if (ctx->backend->has_progress_cb()) {
+                    if (!ctx->backend->notify_progress(0, 0, "@RESET:Exceeds GPU VRAM - continuing on CPU...")) {
+                        set_err("Cancelled by user");
+                        return -99;
+                    }
                 }
-            }
-            err.clear();
-            rgba.clear();
-            ok = cpu->decode(z_ptr, h.z_len, y_ptr, h.y_len, h.orig_w, h.orig_h, h.shape_w, h.shape_h, output_bgra != 0, rgba, err);
-            if (ok) {
-                used_gpu = false;
-                used_dev = std::move(fb_dev);
+                hpcm::HpcmModel cpu_model;
+                std::string load_err;
+                if (!cpu_model.load(ctx->model_path, true, load_err)) {
+                    set_err(err + " (CPU fallback load failed: " + load_err + ")");
+                    return -5;
+                }
+                auto cpu = hpcm::create_cpu_backend(cpu_model, ctx->num_threads);
+                attach_progress(*cpu, ctx->prog_fn, ctx->prog_ud);
+                std::string fb_dev = cpu->device_name() + " (VRAM fallback)";
+                if (cpu->has_progress_cb()) {
+                    std::string dev_tag = "@DEV:" + fb_dev;
+                    if (!cpu->notify_progress(0, 0, dev_tag.c_str())) {
+                        set_err("Cancelled by user");
+                        return -99;
+                    }
+                }
+                err.clear();
+                rgba.clear();
+                ok = cpu->decode(z_ptr, h.z_len, y_ptr, h.y_len, h.orig_w, h.orig_h, h.shape_w, h.shape_h, output_bgra != 0, rgba, err);
+                if (ok) {
+                    used_gpu = false;
+                    used_dev = std::move(fb_dev);
+                }
             }
         }
         if (!ok) {
+            if (direct_pix) std::free(direct_pix);
             set_err(err);
             return (err == "Cancelled by user") ? -99 : -5;
         }
     } catch (const std::bad_alloc&) {
+        if (direct_pix) std::free(direct_pix);
+        attach_progress(*ctx->backend, ctx->prog_fn, ctx->prog_ud);
         set_err("Out of system memory (image exceeds available RAM)");
         return -6;
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
 
-    uint8_t* pix = (uint8_t*)std::malloc(rgba.size());
-    if (!pix) { set_err("Out of memory"); return -6; }
-    std::memcpy(pix, rgba.data(), rgba.size());
+    uint8_t* pix = direct_pix;
+    if (!pix) {
+        pix = (uint8_t*)std::malloc(rgba.size());
+        if (!pix) { set_err("Out of memory"); return -6; }
+        std::memcpy(pix, rgba.data(), rgba.size());
+    }
     *out_pixels = pix;
     *out_width = h.orig_w;
     *out_height = h.orig_h;
@@ -522,8 +862,8 @@ HPCM_API int32_t hpcm_decode_memory(
         std::memset(out_stats, 0, sizeof(*out_stats));
         out_stats->width = h.orig_w;
         out_stats->height = h.orig_h;
-        out_stats->pad_w = h.shape_w * 64;
-        out_stats->pad_h = h.shape_h * 64;
+        out_stats->pad_w = is_tiled ? h.orig_w : (h.shape_w * 64);
+        out_stats->pad_h = is_tiled ? h.orig_h : (h.shape_h * 64);
         out_stats->y_bytes = h.y_len;
         out_stats->z_bytes = h.z_len;
         out_stats->thumb_bytes = h.thumb_len;

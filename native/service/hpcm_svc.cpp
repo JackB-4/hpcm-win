@@ -77,7 +77,7 @@ std::wstring get_user_profile_dir() {
     return L"";
 }
 
-bool read_watch_enabled_registry(bool default_val = true) {
+bool read_watch_enabled_registry(bool default_val = false) {
     HKEY hk = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\HPCM", 0, KEY_READ, &hk) != ERROR_SUCCESS) {
         return default_val;
@@ -383,55 +383,112 @@ bool looks_like_standard_image(const uint8_t* m, DWORD n) {
     return false;
 }
 
+std::vector<std::wstring> get_watched_media_dirs() {
+    std::vector<std::wstring> dirs;
+    std::unordered_set<std::wstring> seen;
+    auto add_dir = [&](std::wstring p) {
+        while (!p.empty() && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+        if (p.empty()) return;
+        DWORD attr = GetFileAttributesW(p.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return;
+        std::wstring key = to_lower_w(p);
+        if (seen.insert(key).second) dirs.push_back(std::move(p));
+    };
+    const KNOWNFOLDERID kfids[] = {
+        FOLDERID_Desktop,
+        FOLDERID_Downloads,
+        FOLDERID_Pictures,
+        FOLDERID_Documents,
+    };
+    for (const auto& id : kfids) {
+        wchar_t* p = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p)) && p) {
+            add_dir(p);
+            CoTaskMemFree(p);
+        }
+    }
+    std::wstring prof = get_user_profile_dir();
+    if (!prof.empty()) {
+        add_dir(prof + L"\\Desktop");
+        add_dir(prof + L"\\Downloads");
+        add_dir(prof + L"\\Pictures");
+        add_dir(prof + L"\\Documents");
+    }
+    wchar_t od[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"OneDrive", od, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        std::wstring ods(od, n);
+        add_dir(ods + L"\\Desktop");
+        add_dir(ods + L"\\Pictures");
+        add_dir(ods + L"\\Documents");
+    }
+    return dirs;
+}
+
 class RenameWatcher {
 public:
     RenameWatcher(ServiceHost& host, std::atomic<int64_t>& last_active_ms, HANDLE stop_event)
         : host_(host), last_active_ms_(last_active_ms), stop_event_(stop_event) {}
 
-    bool start(const std::wstring& root_dir) {
-        if (root_dir.empty()) return false;
-        root_dir_ = root_dir;
-        while (!root_dir_.empty() && (root_dir_.back() == L'\\' || root_dir_.back() == L'/')) {
-            root_dir_.pop_back();
+    bool start(const std::vector<std::wstring>& root_dirs) {
+        for (auto root : root_dirs) {
+            while (!root.empty() && (root.back() == L'\\' || root.back() == L'/')) root.pop_back();
+            if (root.empty()) continue;
+            HANDLE h = CreateFileW(
+                root.c_str(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                watched_dirs_.push_back({std::move(root), h});
+            }
         }
-        dir_handle_ = CreateFileW(
-            root_dir_.c_str(),
-            FILE_LIST_DIRECTORY,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-            nullptr);
-        if (dir_handle_ == INVALID_HANDLE_VALUE) return false;
+        if (watched_dirs_.empty()) return false;
 
         active_ = true;
         worker_thread_ = std::thread([this]() { worker_loop(); });
-        watch_thread_  = std::thread([this]() { watch_loop(); });
+        for (size_t i = 0; i < watched_dirs_.size(); ++i) {
+            watch_threads_.emplace_back([this, i]() { watch_loop(i); });
+        }
         return true;
     }
 
     void stop() {
         if (!active_) return;
         active_ = false;
-        if (dir_handle_ != INVALID_HANDLE_VALUE) {
-            CancelIoEx(dir_handle_, nullptr);
+        for (auto& wd : watched_dirs_) {
+            if (wd.handle != INVALID_HANDLE_VALUE) CancelIoEx(wd.handle, nullptr);
         }
         {
             std::lock_guard<std::mutex> lk(q_mtx_);
             stopping_ = true;
         }
         q_cv_.notify_all();
-        if (watch_thread_.joinable()) watch_thread_.join();
-        if (worker_thread_.joinable()) worker_thread_.join();
-        if (dir_handle_ != INVALID_HANDLE_VALUE) {
-            CloseHandle(dir_handle_);
-            dir_handle_ = INVALID_HANDLE_VALUE;
+        for (auto& t : watch_threads_) {
+            if (t.joinable()) t.join();
         }
+        watch_threads_.clear();
+        if (worker_thread_.joinable()) worker_thread_.join();
+        for (auto& wd : watched_dirs_) {
+            if (wd.handle != INVALID_HANDLE_VALUE) {
+                CloseHandle(wd.handle);
+                wd.handle = INVALID_HANDLE_VALUE;
+            }
+        }
+        watched_dirs_.clear();
     }
 
     bool is_active() const { return active_; }
 
 private:
+    struct WatchedDir {
+        std::wstring root;
+        HANDLE handle = INVALID_HANDLE_VALUE;
+    };
+
     void enqueue(const std::wstring& full_path) {
         std::wstring key = to_lower_w(full_path);
         std::lock_guard<std::mutex> lk(q_mtx_);
@@ -444,7 +501,6 @@ private:
     bool is_recent_self_write(const std::wstring& lower_path) {
         std::lock_guard<std::mutex> lk(self_mtx_);
         int64_t now = now_steady_ms();
-        // Prune stale entries (>5s)
         for (auto it = self_writes_.begin(); it != self_writes_.end(); ) {
             if (now - it->second > 5000) it = self_writes_.erase(it);
             else ++it;
@@ -458,7 +514,9 @@ private:
         self_writes_[lower_path] = now_steady_ms();
     }
 
-    void watch_loop() {
+    void watch_loop(size_t dir_idx) {
+        HANDLE dir_handle = watched_dirs_[dir_idx].handle;
+        const std::wstring& root_dir = watched_dirs_[dir_idx].root;
         std::vector<uint8_t> buf(64 * 1024);
         HANDLE io_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         HANDLE waits[2] = { stop_event_, io_ev };
@@ -469,10 +527,10 @@ private:
             ov.hEvent = io_ev;
             DWORD bytes_ret = 0;
             BOOL ok = ReadDirectoryChangesW(
-                dir_handle_,
+                dir_handle,
                 buf.data(),
                 (DWORD)buf.size(),
-                TRUE, // watch subtree (%USERPROFILE%)
+                TRUE, // watch media folder subtree (Desktop/Downloads/Pictures/Documents)
                 FILE_NOTIFY_CHANGE_FILE_NAME,
                 &bytes_ret,
                 &ov,
@@ -487,16 +545,16 @@ private:
 
             DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
             if (wr == WAIT_OBJECT_0) {
-                CancelIoEx(dir_handle_, &ov);
+                CancelIoEx(dir_handle, &ov);
                 break;
             }
             if (wr != WAIT_OBJECT_0 + 1) break;
 
-            if (!GetOverlappedResult(dir_handle_, &ov, &bytes_ret, FALSE)) {
+            if (!GetOverlappedResult(dir_handle, &ov, &bytes_ret, FALSE)) {
                 if (WaitForSingleObject(stop_event_, 0) == WAIT_OBJECT_0) break;
                 continue;
             }
-            if (bytes_ret == 0) continue; // buffer overflow — re-issue immediately
+            if (bytes_ret == 0) continue;
 
             size_t offset = 0;
             while (offset < bytes_ret) {
@@ -504,7 +562,7 @@ private:
                 if (info->Action == FILE_ACTION_RENAMED_NEW_NAME && info->FileNameLength > 0) {
                     std::wstring rel(info->FileName, info->FileNameLength / sizeof(wchar_t));
                     if (should_watch_candidate(rel)) {
-                        enqueue(root_dir_ + L"\\" + rel);
+                        enqueue(root_dir + L"\\" + rel);
                     }
                 }
                 if (info->NextEntryOffset == 0) break;
@@ -590,7 +648,7 @@ private:
         ReadFile(hf, magic, sizeof(magic), &rd, nullptr);
         CloseHandle(hf);
 
-        if (fsz.QuadPart < 16 || fsz.QuadPart > (LONGLONG)(256LL * 1024 * 1024)) return false;
+        if (fsz.QuadPart < 16 || fsz.QuadPart > (LONGLONG)(1024LL * 1024 * 1024)) return false;
 
         bool is_hpcm = (rd >= 8 && std::memcmp(magic, hpcm::HPCMBIT2_MAGIC, 8) == 0);
         fs::path p(full_path);
@@ -701,12 +759,11 @@ private:
     ServiceHost& host_;
     std::atomic<int64_t>& last_active_ms_;
     HANDLE stop_event_ = nullptr;
-    HANDLE dir_handle_ = INVALID_HANDLE_VALUE;
-    std::wstring root_dir_;
+    std::vector<WatchedDir> watched_dirs_;
     bool active_ = false;
     std::atomic<uint64_t> tmp_seq_{0};
 
-    std::thread watch_thread_;
+    std::vector<std::thread> watch_threads_;
     std::thread worker_thread_;
 
     std::mutex q_mtx_;
@@ -788,12 +845,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     HANDLE hStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::atomic<int64_t> last_active_ms(now_steady_ms());
 
-    bool want_watch = (watch_override >= 0) ? (watch_override != 0) : read_watch_enabled_registry(true);
+    bool want_watch = (watch_override >= 0) ? (watch_override != 0) : read_watch_enabled_registry(false);
     RenameWatcher watcher(host, last_active_ms, hStopEvent);
     bool watch_active = false;
     if (want_watch) {
-        std::wstring profile_dir = get_user_profile_dir();
-        watch_active = watcher.start(profile_dir);
+        watch_active = watcher.start(get_watched_media_dirs());
     }
 
     uint64_t shm_seq = 0;
@@ -983,14 +1039,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                             if (!err.empty()) write_ov(err.data(), err.size());
                         }
                     } else {
-                        size_t nbytes = (size_t)w * h * 4;
-                        char shm_name[64];
-                        std::snprintf(shm_name, sizeof(shm_name), "Local\\HPCMShm_%lu_%llu", (unsigned long)pid, (unsigned long long)(++shm_seq));
-                        wchar_t wshm[64] = {};
-                        MultiByteToWideChar(CP_UTF8, 0, shm_name, -1, wshm, 64);
-
-                        HANDLE hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, sec.ptr(), PAGE_READWRITE,
-                                                         (DWORD)((uint64_t)nbytes >> 32), (DWORD)((uint64_t)nbytes & 0xFFFFFFFFull), wshm);
+                        size_t nbytes = (size_t)w * (size_t)h * 4u;
+                        HANDLE hMap = nullptr;
+                        char shm_name[64] = {};
+                        if (nbytes <= 0xFFFFFFFFull) {
+                            std::snprintf(shm_name, sizeof(shm_name), "Local\\HPCMShm_%lu_%llu", (unsigned long)pid, (unsigned long long)(++shm_seq));
+                            wchar_t wshm[64] = {};
+                            MultiByteToWideChar(CP_UTF8, 0, shm_name, -1, wshm, 64);
+                            hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, sec.ptr(), PAGE_READWRITE,
+                                                      (DWORD)((uint64_t)nbytes >> 32), (DWORD)((uint64_t)nbytes & 0xFFFFFFFFull), wshm);
+                        }
                         if (hMap) {
                             void* view = MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, nbytes);
                             if (view) {

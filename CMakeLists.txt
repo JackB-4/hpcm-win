@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(hpcm_win VERSION 2.1.0 LANGUAGES CXX)
+project(hpcm_win VERSION 2.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,6 +15,7 @@ add_library(hpcm_core SHARED
     native/core/hpcm_model.cpp
     native/core/hpcm_codec.cpp
     native/core/hpcm_gpu_cuda.cpp
+    native/core/hpcm_gpu_vulkan.cpp
     native/core/hpcm_gpu_d3d12.cpp
     native/core/hpcm_cpu_sse.cpp
     native/core/hpcm_cpu.cpp
@@ -26,7 +27,7 @@ if(MSVC)
     set_source_files_properties(native/core/hpcm_cpu_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 endif()
 target_compile_definitions(hpcm_core PRIVATE HPCM_CORE_EXPORTS)
-target_link_libraries(hpcm_core PRIVATE ole32 oleaut32 windowscodecs d3d12 dxgi)
+target_link_libraries(hpcm_core PRIVATE ole32 oleaut32 windowscodecs d3d12 dxgi cabinet)
 
 add_library(hpcm_wic SHARED
     native/wic/hpcm_wic.cpp

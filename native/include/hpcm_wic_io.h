@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -62,9 +63,21 @@ inline bool wic_load_rgb8(const std::string& path, std::vector<uint8_t>& rgb, ui
     if (FAILED(hr)) { err = "Format conversion to RGB24 failed"; return false; }
 
     uint32_t stride = w * 3;
-    rgb.resize((size_t)stride * h);
-    hr = conv->CopyPixels(nullptr, stride, (UINT)rgb.size(), rgb.data());
-    if (FAILED(hr)) { err = "CopyPixels failed"; return false; }
+    uint64_t total_bytes = (uint64_t)stride * (uint64_t)h;
+    rgb.resize((size_t)total_bytes);
+    if (total_bytes <= 0xF0000000ull) {
+        hr = conv->CopyPixels(nullptr, stride, (UINT)total_bytes, rgb.data());
+        if (FAILED(hr)) { err = "CopyPixels failed"; return false; }
+    } else {
+        // Strip-read images >3.75 GiB raw RGB without overflowing 32-bit cbBufferSize
+        uint32_t strip_h = std::max(1u, (uint32_t)(0x40000000ull / std::max(1u, stride)));
+        for (uint32_t y = 0; y < h; y += strip_h) {
+            uint32_t rows = std::min(strip_h, h - y);
+            WICRect rc = {0, (INT)y, (INT)w, (INT)rows};
+            hr = conv->CopyPixels(&rc, stride, (UINT)((uint64_t)rows * stride), rgb.data() + (size_t)y * stride);
+            if (FAILED(hr)) { err = "CopyPixels strip failed"; return false; }
+        }
+    }
     return true;
 }
 
@@ -130,20 +143,28 @@ inline bool wic_save_image_rgba(const std::string& path, const uint8_t* pixels, 
     hr = frame->SetPixelFormat(&target);
     if (FAILED(hr)) { err = "Frame SetPixelFormat failed"; return false; }
 
-    std::vector<uint8_t> bgr((size_t)w * h * 3);
-    for (size_t i = 0, n = (size_t)w * h; i < n; ++i) {
-        if (is_bgra) {
-            bgr[i * 3 + 0] = pixels[i * 4 + 0];
-            bgr[i * 3 + 1] = pixels[i * 4 + 1];
-            bgr[i * 3 + 2] = pixels[i * 4 + 2];
-        } else {
-            bgr[i * 3 + 0] = pixels[i * 4 + 2];
-            bgr[i * 3 + 1] = pixels[i * 4 + 1];
-            bgr[i * 3 + 2] = pixels[i * 4 + 0];
+    // Stream BGR rows in small <=16 MB chunks instead of duplicating a multi-GB full image buffer!
+    const uint32_t bgr_stride = w * 3u;
+    const uint32_t strip_rows = std::max(1u, std::min(h, (uint32_t)((16ull * 1024 * 1024) / std::max(1u, bgr_stride))));
+    std::vector<uint8_t> bgr((size_t)strip_rows * bgr_stride);
+    for (uint32_t y0 = 0; y0 < h; y0 += strip_rows) {
+        uint32_t rows = std::min(strip_rows, h - y0);
+        size_t n = (size_t)rows * w;
+        const uint8_t* src = pixels + (size_t)y0 * w * 4u;
+        for (size_t i = 0; i < n; ++i) {
+            if (is_bgra) {
+                bgr[i * 3 + 0] = src[i * 4 + 0];
+                bgr[i * 3 + 1] = src[i * 4 + 1];
+                bgr[i * 3 + 2] = src[i * 4 + 2];
+            } else {
+                bgr[i * 3 + 0] = src[i * 4 + 2];
+                bgr[i * 3 + 1] = src[i * 4 + 1];
+                bgr[i * 3 + 2] = src[i * 4 + 0];
+            }
         }
+        hr = frame->WritePixels(rows, bgr_stride, (UINT)((size_t)rows * bgr_stride), bgr.data());
+        if (FAILED(hr)) { err = "WritePixels failed"; return false; }
     }
-    hr = frame->WritePixels(h, w * 3, (UINT)bgr.size(), bgr.data());
-    if (FAILED(hr)) { err = "WritePixels failed"; return false; }
     hr = frame->Commit();
     if (FAILED(hr)) { err = "Frame Commit failed"; return false; }
     hr = enc->Commit();
@@ -178,27 +199,31 @@ inline bool fast_save_bmp_bgra(const std::string& path, const uint8_t* bgra, uin
     wr32(30, 0u);                // biCompression = BI_RGB
     wr32(34, (uint32_t)pix_bytes);
 
-    // Flip rows once into a contiguous buffer for a single high-throughput sequential WriteFile!
-    std::vector<uint8_t> out((size_t)file_size);
-    std::memcpy(out.data(), hdr, 54);
-    uint8_t* dst = out.data() + 54;
-    for (uint32_t y = 0; y < h; ++y) {
-        std::memcpy(dst + (size_t)y * row_bytes, bgra + (size_t)(h - 1u - y) * row_bytes, (size_t)row_bytes);
-    }
-
+    // Stream bottom-up rows in a compact <=16 MB chunk buffer (avoids duplicating 2+ GB RAM on 500+ MP images!)
     std::wstring wpath = utf8_to_wide(path);
     HANDLE hf = CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf == INVALID_HANDLE_VALUE) { err = "Failed to open BMP preview for writing: " + path; return false; }
-    size_t off = 0;
-    while (off < out.size()) {
-        DWORD chunk = (DWORD)std::min<size_t>(out.size() - off, 64 * 1024 * 1024);
-        DWORD wr = 0;
-        if (!WriteFile(hf, out.data() + off, chunk, &wr, nullptr) || wr != chunk) {
+    DWORD wr = 0;
+    if (!WriteFile(hf, hdr, 54, &wr, nullptr) || wr != 54) {
+        CloseHandle(hf);
+        err = "Write header failed: " + path;
+        return false;
+    }
+    const uint32_t chunk_rows = std::max(1u, std::min(h, (uint32_t)((16ull * 1024 * 1024) / std::max<uint64_t>(1ull, row_bytes))));
+    std::vector<uint8_t> chunk_buf((size_t)chunk_rows * (size_t)row_bytes);
+    for (uint32_t y0 = 0; y0 < h; y0 += chunk_rows) {
+        uint32_t rows = std::min(chunk_rows, h - y0);
+        for (uint32_t r = 0; r < rows; ++r) {
+            uint32_t src_y = h - 1u - (y0 + r);
+            std::memcpy(chunk_buf.data() + (size_t)r * (size_t)row_bytes,
+                        bgra + (size_t)src_y * (size_t)row_bytes, (size_t)row_bytes);
+        }
+        size_t bytes = (size_t)rows * (size_t)row_bytes;
+        if (!WriteFile(hf, chunk_buf.data(), (DWORD)bytes, &wr, nullptr) || wr != (DWORD)bytes) {
             CloseHandle(hf);
             err = "Write failed: " + path;
             return false;
         }
-        off += wr;
     }
     CloseHandle(hf);
     return true;
@@ -220,8 +245,27 @@ inline bool wic_encode_jpeg_thumb(const uint8_t* rgb, uint32_t w, uint32_t h, ui
     }
 
     ComPtr<IWICBitmap> bmp;
-    if (FAILED(fac->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat24bppRGB, stride, stride * h, const_cast<BYTE*>(rgb), &bmp)))
-        return false;
+    std::vector<uint8_t> pre_rgb;
+    if ((uint64_t)stride * (uint64_t)h > 0xE0000000ull) {
+        // Box-subsample huge (>1.2 GP) images directly to thumbnail dimensions without 32-bit WIC overflow
+        pre_rgb.resize((size_t)tw * th * 3u);
+        for (uint32_t ty = 0; ty < th; ++ty) {
+            uint32_t sy = (uint32_t)(((uint64_t)ty * h) / th);
+            const uint8_t* srow = rgb + (size_t)sy * stride;
+            uint8_t* drow = pre_rgb.data() + (size_t)ty * tw * 3u;
+            for (uint32_t tx = 0; tx < tw; ++tx) {
+                uint32_t sx = (uint32_t)(((uint64_t)tx * w) / tw);
+                drow[tx * 3 + 0] = srow[sx * 3 + 0];
+                drow[tx * 3 + 1] = srow[sx * 3 + 1];
+                drow[tx * 3 + 2] = srow[sx * 3 + 2];
+            }
+        }
+        if (FAILED(fac->CreateBitmapFromMemory(tw, th, GUID_WICPixelFormat24bppRGB, tw * 3u, (UINT)pre_rgb.size(), pre_rgb.data(), &bmp)))
+            return false;
+    } else {
+        if (FAILED(fac->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat24bppRGB, stride, (UINT)((uint64_t)stride * h), const_cast<BYTE*>(rgb), &bmp)))
+            return false;
+    }
 
     ComPtr<IWICBitmapScaler> scaler;
     if (FAILED(fac->CreateBitmapScaler(&scaler))) return false;

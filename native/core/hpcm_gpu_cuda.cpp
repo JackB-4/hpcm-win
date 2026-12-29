@@ -12,6 +12,7 @@
 #include "cuda/hpcm_kernels_ptx.h"
 
 #include <windows.h>
+#include <compressapi.h>
 #include <immintrin.h>
 
 #include <algorithm>
@@ -125,25 +126,15 @@ struct CudaDriverApi {
     }
 };
 
-// Decompress embedded XPRESS_HUFF PTX via built-in Windows ntdll.dll (0 external deps!)
+// Decompress embedded XPRESS_HUFF PTX via public Windows Compression API (Cabinet.lib / compressapi.h)
 static bool decompress_xpress_huff(const uint8_t* comp, size_t comp_sz, size_t raw_sz, std::vector<char>& out) {
-    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
-    if (!ntdll) return false;
-    using RtlGetWsFn = LONG (NTAPI*)(USHORT, PULONG, PULONG);
-    using RtlDecompExFn = LONG (NTAPI*)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG, PVOID);
-    auto pGetWs = reinterpret_cast<RtlGetWsFn>(GetProcAddress(ntdll, "RtlGetCompressionWorkSpaceSize"));
-    auto pDecEx = reinterpret_cast<RtlDecompExFn>(GetProcAddress(ntdll, "RtlDecompressBufferEx"));
-    if (!pGetWs || !pDecEx) return false;
-
-    const USHORT FMT = 0x0004; // COMPRESSION_FORMAT_XPRESS_HUFF
-    ULONG ws_buf = 0, ws_frag = 0;
-    if (pGetWs(FMT, &ws_buf, &ws_frag) != 0) return false;
-    std::vector<uint8_t> ws(ws_frag);
+    DECOMPRESSOR_HANDLE hDec = nullptr;
+    if (!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &hDec) || !hDec) return false;
     out.resize(raw_sz + 1, 0);
-    ULONG out_sz = 0;
-    LONG rc = pDecEx(FMT, reinterpret_cast<PUCHAR>(out.data()), (ULONG)raw_sz,
-                     const_cast<PUCHAR>(comp), (ULONG)comp_sz, &out_sz, ws.data());
-    return rc == 0 && out_sz == raw_sz;
+    SIZE_T out_sz = 0;
+    BOOL ok = Decompress(hDec, comp, comp_sz, out.data(), raw_sz, &out_sz);
+    CloseDecompressor(hDec);
+    return (ok != FALSE) && (out_sz == raw_sz);
 }
 
 static inline uint64_t align256(uint64_t v) { return (v + 255ull) & ~255ull; }
