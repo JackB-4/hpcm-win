@@ -31,6 +31,17 @@ function Write-Step([string]$Msg) { Write-Host "==> $Msg" -ForegroundColor Cyan 
 function Write-Ok([string]$Msg)   { Write-Host "  [OK] $Msg" -ForegroundColor Green }
 function Write-Warn([string]$Msg) { Write-Host "  [!] $Msg" -ForegroundColor Yellow }
 
+function Get-FileSha256Hex([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        try {
+            $bytes = $sha.ComputeHash($fs)
+            return ([System.BitConverter]::ToString($bytes) -replace "-", "").ToLowerInvariant()
+        } finally { $fs.Dispose() }
+    } finally { $sha.Dispose() }
+}
+
 function Test-DeveloperModeEnabled {
     try {
         $val = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name "AllowDevelopmentWithoutDevLicense" -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
@@ -192,7 +203,7 @@ $dstDefaultModel = Join-Path $ModelsDir $modelFileName
 $needModel = (-not (Test-Path $dstDefaultModel)) -or $Force
 if ((-not $needModel) -and (Test-Path $dstDefaultModel)) {
     if ($modelExpectedSha256) {
-        $localHash = (Get-FileHash -Path $dstDefaultModel -Algorithm SHA256).Hash.ToLowerInvariant()
+        $localHash = Get-FileSha256Hex $dstDefaultModel
         if ($localHash -ne $modelExpectedSha256) { $needModel = $true }
     } elseif ($modelExpectedSize -gt 0) {
         $localSize = (Get-Item -Path $dstDefaultModel).Length
